@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aiecosystem"
+version = "0.1.0"
+description = "Pure-stdlib Python SDK for AIEcosystem local Brain (Unix IPC)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+    { name = "tuhin-su", email = "tuhinsubhraghara29195@gmail.com" },
+]
+keywords = ["aiecosystem", "llm", "local-ai", "unix-socket", "sdk", "multimodal"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/tuhin-su/aiecosystem-python"
+Repository = "https://github.com/tuhin-su/aiecosystem-python"
+Issues = "https://github.com/tuhin-su/aiecosystem-python/issues"
+Engine = "https://github.com/tuhin-su/AIEcosystem"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["aiecosystem*"]
+
+[tool.setuptools.package-data]
+aiecosystem = ["py.typed"]
