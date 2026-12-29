@@ -1139,6 +1139,14 @@ capabilities = ["ocr", "vision"]
             finally:
                 srv.close()
 
+    def test_lora_set_specification(self) -> None:
+        from aiecosystem import LoRAs
+        from aiecosystem.types import normalize_lora_list
+
+        self.assertEqual(normalize_lora_list({LoRAs.QWEN_EDIT_SKIN}), ["qwen-edit-skin"])
+        self.assertEqual(normalize_lora_list(frozenset({(LoRAs.QWEN_EDIT_SKIN, 0.7)})), ["qwen-edit-skin:0.7"])
+        self.assertEqual(normalize_lora_list([{LoRAs.LIGHTNING_4STEPS}]), ["Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16"])
+
 
 if __name__ == "__main__":
     unittest.main()

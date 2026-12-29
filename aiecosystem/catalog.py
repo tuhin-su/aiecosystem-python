@@ -6,7 +6,7 @@ import json
 import os
 import re
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, Union
@@ -298,6 +298,7 @@ LoraSpec = Union[
     KnownLoraLiteral,
     str,
     Sequence[Union[LoraName, tuple[LoraName, float]]],
+    AbstractSet[Union[LoraName, tuple[LoraName, float]]],
     Mapping[LoRAs, float],
     Mapping[KnownLoraLiteral, float],
     Mapping[str, float],

@@ -442,7 +442,7 @@ def normalize_image_list(
 
 
 def normalize_lora_list(loras: Any) -> list[str]:
-    """Normalize str, (name, weight), {name: weight}, {'name': ..., 'weight': ...}, or lists thereof into ['stem[:weight]']."""
+    """Normalize str, (name, weight), {name: weight}, {'name': ..., 'weight': ...}, or lists/sets thereof into ['stem[:weight]']."""
     if loras is None:
         return []
     if isinstance(loras, dict):
@@ -451,7 +451,7 @@ def normalize_lora_list(loras: Any) -> list[str]:
             w = loras.get("weight", loras.get("scale"))
             return [f"{name}:{float(w)}" if w is not None else name] if name else []
         return [f"{str(k).strip()}:{float(v)}" for k, v in loras.items() if str(k).strip()]
-    items = list(loras) if isinstance(loras, (list, tuple)) else [loras]
+    items = list(loras) if isinstance(loras, (list, tuple, set, frozenset)) else [loras]
     out: list[str] = []
     for item in items:
         if item is None:
@@ -465,7 +465,7 @@ def normalize_lora_list(loras: Any) -> list[str]:
             name = str(item[0]).strip()
             if name:
                 out.append(f"{name}:{float(item[1])}" if len(item) > 1 and item[1] is not None else name)
-        elif isinstance(item, dict):
+        elif isinstance(item, (dict, set, frozenset)):
             out.extend(normalize_lora_list(item))
         else:
             raise AIEcosystemError(f"Unsupported LoRA specification: {item!r}")
