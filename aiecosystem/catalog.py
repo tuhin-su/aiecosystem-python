@@ -555,6 +555,49 @@ def _default_home(home: str | Path | None = None) -> Path:
     return Path.cwd()
 
 
+def _load_toml(path: Path) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        return tomllib.loads(raw)
+    # Minimal Python 3.10 fallback for [[models]] / [[entries]] array-of-tables blocks.
+    data: dict[str, list[dict[str, Any]]] = {}
+    current_key: str | None = None
+    current: dict[str, Any] | None = None
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("[[") and s.endswith("]]"):
+            if current is not None and current_key is not None:
+                data.setdefault(current_key, []).append(current)
+            current_key = s[2:-2].strip()
+            current = {}
+            continue
+        if s.startswith("["):
+            if current is not None and current_key is not None:
+                data.setdefault(current_key, []).append(current)
+            current_key = None
+            current = None
+            continue
+        if current is not None and "=" in s:
+            k, _, v = s.partition("=")
+            k, v = k.strip(), v.strip()
+            if v.startswith('"') and v.endswith('"'):
+                current[k] = v[1:-1]
+            elif v in ("true", "false"):
+                current[k] = v == "true"
+            elif v.startswith("[") and v.endswith("]"):
+                current[k] = [x.strip().strip('"').strip("'") for x in v[1:-1].split(",") if x.strip()]
+            else:
+                try:
+                    current[k] = int(v) if "." not in v else float(v)
+                except ValueError:
+                    current[k] = v
+    if current is not None and current_key is not None:
+        data.setdefault(current_key, []).append(current)
+    return data
+
+
 def discover_catalog(
     home: str | Path | None = None,
     config_path: str | Path | None = None,
@@ -582,9 +625,9 @@ def discover_catalog(
     cfg_loras_meta: dict[str, dict[str, Any]] = {}
 
     manifest_path = root / "models/manifest.toml"
-    if tomllib is not None and manifest_path.is_file():
+    if manifest_path.is_file():
         try:
-            manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = _load_toml(manifest_path)
             for row in manifest.get("models") or []:
                 mid = str(row.get("id") or "").strip()
                 if mid:
@@ -611,9 +654,9 @@ def discover_catalog(
             pass
 
     minmap_path = root / "models/hf_minmap.toml"
-    if tomllib is not None and minmap_path.is_file():
+    if minmap_path.is_file():
         try:
-            mm = tomllib.loads(minmap_path.read_text(encoding="utf-8"))
+            mm = _load_toml(minmap_path)
             for row in mm.get("entries") or []:
                 eid = str(row.get("id") or "").strip()
                 if eid:
