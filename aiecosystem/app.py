@@ -6,8 +6,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .agent import Agent, AgentTeam, Tool, ToolRegistry
+from .agi import AGIAgent
 from .brain import Brain
 from .container_mcp import ContainerConfig, ContainerRuntime, MCPClient, MCPServerConfig
+from .cron import CronManager
 from .graph import GraphMap
 from .knowledge import KnowledgeBase, KnowledgeGraph
 from .largelab import (
@@ -18,8 +20,12 @@ from .largelab import (
     LoraTrainingConfig,
     TrainingRun,
 )
+from .plugins import PluginManager, RegistryHub
+from .policy import HookRegistry, PermissionPolicy
 from .rag import RAGAnswer, RAGIndex, SearchHit
-from .skills import Skill, SkillRegistry
+from .skills import Skill, SkillManager, SkillRegistry
+from .system import SystemToolkit
+from .web import web_tools
 from .types import (
     ChatResult,
     EmbeddingResult,
@@ -66,12 +72,37 @@ class AIEcosystem:
         self.workspace = Path(workspace_dir)
         self.skills = SkillRegistry()
         self.tools = ToolRegistry()
-        self.rag = RAGIndex(self.brain)
-        self.kg = KnowledgeGraph()
+        self.policy = PermissionPolicy(workspace=Path(".").resolve())
+        self.hooks = HookRegistry()
+        self.system = SystemToolkit()
+        self.cron = CronManager(
+            db_path=self.workspace / "cron.sqlite",
+            workspace=self.workspace,
+        )
+        self.plugins = PluginManager(
+            plugins_dir=self.workspace / "plugins",
+            skills_dir=self.workspace / "skills",
+            skill_registry=self.skills,
+        )
+        self.skill_manager = SkillManager(
+            skills_dir=self.workspace / "skills",
+            registry=self.skills,
+            hub=self.plugins.hub,
+        )
+        for t in [
+            *self.cron.to_tools(),
+            *self.plugins.to_tools(),
+            *self.skill_manager.to_tools(),
+            *web_tools(),
+        ]:
+            self.tools.register(t)
+        self.rag = RAGIndex(self.brain, persist_path=self.workspace / "rag.sqlite")
+        self.kg = KnowledgeGraph(persist_path=self.workspace / "knowledge_graph.sqlite")
         self.kb = KnowledgeBase(self.brain, rag=self.rag, graph=self.kg)
         self.hub = CentralLearningHub(
             self.brain,
             db_path=self.workspace / "central_learning.sqlite",
+            skills_dir=self.workspace / "skills",
             skills=self.skills,
             rag=self.rag,
             knowledge=self.kb,
@@ -188,6 +219,28 @@ class AIEcosystem:
 
     def graph(self, name: str = "workflow", **kwargs: Any) -> GraphMap:
         return GraphMap(name, **kwargs)
+
+    def agi(
+        self,
+        name: str = "agi",
+        *,
+        workspace: str | Path = ".",
+        **kwargs: Any,
+    ) -> AGIAgent:
+        return AGIAgent(
+            self.brain,
+            name=name,
+            workspace=workspace,
+            lab_dir=self.workspace,
+            hub=self.hub,
+            system_toolkit=self.system,
+            cron_manager=self.cron,
+            plugin_manager=self.plugins,
+            skill_manager=self.skill_manager,
+            policy=self.policy,
+            hooks=self.hooks,
+            **kwargs,
+        )
 
     # --- Central LargeLab Learning & LoRA Training ---
 
