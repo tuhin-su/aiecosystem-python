@@ -1,0 +1,512 @@
+"""Claude Code / OpenCode style Terminal UI & CLI for AIEcosystem AGIAgent."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any, IO
+
+from .agent import AgentStep
+from .agi import AGIAgent
+from .brain import Brain
+from .container_mcp import ContainerConfig, ContainerRuntime
+from .policy import PermissionPolicy
+from .system import SystemToolkit
+
+
+class _Ansi:
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    CYAN = "\033[36m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    RED = "\033[31m"
+    MAGENTA = "\033[35m"
+    BLUE = "\033[34m"
+
+
+class TerminalUI:
+    """Clean ANSI terminal renderer (auto-disables colors on non-TTY / --plain / NO_COLOR)."""
+
+    def __init__(
+        self,
+        *,
+        out: IO[str] | None = None,
+        plain: bool = False,
+    ) -> None:
+        import os
+
+        self.out = out or sys.stdout
+        is_tty = hasattr(self.out, "isatty") and self.out.isatty()
+        self.color = (not plain) and is_tty and ("NO_COLOR" not in os.environ)
+
+    def _c(self, code: str, text: str) -> str:
+        if not self.color:
+            return text
+        return f"{code}{text}{_Ansi.RESET}"
+
+    def banner(self, agi: AGIAgent) -> None:
+        stats = agi.hub.stats()
+        tools_n = len(agi.agent.tools)
+        skills_n = stats["skills_count"]
+        rag_n = stats["rag_chunks"]
+        kg_n = stats["kg_entities"]
+        exp_n = stats["total_experiences"]
+
+        w = 64
+        top = "+" + "-" * (w - 2) + "+"
+        lines = [
+            top,
+            f"| {self._c(_Ansi.BOLD + _Ansi.CYAN, 'AIEcosystem AGI Terminal'):<{w - 4}} |",
+            f"| Workspace : {str(agi.workspace)[:w - 17]:<{w - 16}} |",
+            f"| Tools: {tools_n:<3} | Skills: {skills_n:<3} | RAG: {rag_n:<4} | KG: {kg_n:<4} | Exp: {exp_n:<4} |",
+            top,
+            self._c(_Ansi.DIM, "Type a message, /help for commands, or /exit to quit."),
+        ]
+        self.out.write("\n".join(lines) + "\n\n")
+        self.out.flush()
+
+    def on_step(self, step: AgentStep) -> None:
+        if step.tool_calls:
+            for tc, tout in zip(step.tool_calls, step.tool_outputs):
+                fn = tc.get("function") or {}
+                tname = str(fn.get("name") or "tool")
+                args = str(fn.get("arguments") or "{}")
+                if len(args) > 90:
+                    args = args[:87] + "..."
+                raw_out = str(tout.get("content") or "")
+                preview = raw_out.replace("\n", " ")
+                if len(preview) > 100:
+                    preview = preview[:97] + "..."
+                self.out.write(
+                    f"  {self._c(_Ansi.YELLOW, '▶')} {self._c(_Ansi.BOLD, tname)}({self._c(_Ansi.DIM, args)})\n"
+                )
+                self.out.write(
+                    f"    {self._c(_Ansi.GREEN, '↳')} {self._c(_Ansi.DIM, preview)}\n"
+                )
+                if tname == "edit_file" and '"diff"' in raw_out:
+                    try:
+                        diff_txt = json.loads(raw_out).get("diff") or ""
+                        if diff_txt:
+                            for dline in diff_txt.splitlines()[:14]:
+                                color = (
+                                    _Ansi.GREEN
+                                    if dline.startswith("+") and not dline.startswith("+++")
+                                    else (_Ansi.RED if dline.startswith("-") and not dline.startswith("---") else _Ansi.DIM)
+                                )
+                                self.out.write(f"      {self._c(color, dline)}\n")
+                    except Exception:
+                        pass
+            self.out.flush()
+
+    def confirm_tool(self, tool_name: str, args: dict[str, Any], inp: IO[str], policy: PermissionPolicy) -> bool:
+        args_preview = json.dumps(args, default=str)
+        if len(args_preview) > 120:
+            args_preview = args_preview[:117] + "..."
+        self.out.write(
+            f"  {self._c(_Ansi.YELLOW + _Ansi.BOLD, '? Approve')} {tool_name}({args_preview}) [y/N/always]: "
+        )
+        self.out.flush()
+        ans = inp.readline().strip().lower()
+        if ans in ("a", "always"):
+            policy.set_rule(tool_name, "allow")
+            return True
+        return ans in ("y", "yes")
+
+    def render_response(self, text: str, *, elapsed_ms: float = 0.0, tool_calls: int = 0) -> None:
+        meta = f"[{elapsed_ms:.0f}ms" + (f", {tool_calls} tools]" if tool_calls else "]")
+        self.out.write(f"\n{self._c(_Ansi.CYAN + _Ansi.BOLD, 'agi')} {self._c(_Ansi.DIM, meta)}\n")
+        self.out.write(text.rstrip() + "\n\n")
+        self.out.flush()
+
+    def render_error(self, msg: str) -> None:
+        self.out.write(f"{self._c(_Ansi.RED + _Ansi.BOLD, 'error:')} {msg}\n")
+        self.out.flush()
+
+
+def _handle_cli_command(agi: AGIAgent, line: str, ui: TerminalUI) -> bool:
+    """Handle CLI-extended slash commands. Returns True if handled."""
+    cmd, _, arg = line.strip().partition(" ")
+    cmd_low = cmd.lower()
+    arg = arg.strip()
+
+    if cmd_low == "/tools":
+        names = [t.name for t in agi.agent.tools.list()]
+        ui.render_response("Active tools (" + str(len(names)) + "):\n  " + ", ".join(names))
+        return True
+    if cmd_low == "/learn":
+        if not arg:
+            ui.render_error("Usage: /learn <text or file_path>")
+            return True
+        p = Path(arg)
+        if p.is_file():
+            ids = agi.hub.rag.add_file(p)
+            ui.render_response(f"Ingested file {p} ({len(ids)} chunks).")
+        else:
+            ids = agi.hub.knowledge.ingest(arg, extract_graph=False)
+            ui.render_response(f"Learned into RAG ({len(ids)} chunks).")
+        return True
+    if cmd_low == "/graph":
+        goal = arg or "Analyze workspace"
+        compiled = agi.plan_and_execute(goal).compile()
+        res = compiled.invoke({"input": goal})
+        ui.render_response(f"{res.state.get('output', '')}\n\n{compiled.to_ascii()}", elapsed_ms=res.elapsed_ms)
+        return True
+    if cmd_low == "/cron":
+        parts = arg.split()
+        sub = parts[0].lower() if parts else "list"
+        if sub == "list":
+            jobs = agi.cron.list_jobs()
+            if not jobs:
+                ui.render_response("No scheduled cron jobs.")
+            else:
+                lines = [
+                    f"{j.id} | {j.name} | {'enabled' if j.enabled else 'paused'} | "
+                    f"spec={j.cron or j.interval_seconds} | runs={j.run_count} | meta={j.metadata}"
+                    for j in jobs
+                ]
+                ui.render_response("\n".join(lines))
+        elif sub == "tasks":
+            tasks = agi.cron.list_tasks()
+            if not tasks:
+                ui.render_response("No background tasks.")
+            else:
+                lines = [
+                    f"{t.id} | {t.name} | status={t.status} | pid={t.pid} | rc={t.returncode}"
+                    for t in tasks
+                ]
+                ui.render_response("\n".join(lines))
+        elif sub == "add" and len(parts) >= 4:
+            spec, jname, jcmd = parts[1], parts[2], " ".join(parts[3:])
+            try:
+                job = agi.cron.schedule(jname, command=jcmd, interval_seconds=float(spec))
+            except ValueError:
+                job = agi.cron.schedule(jname, command=jcmd, cron=spec)
+            ui.render_response(f"Scheduled job {job.id} ({job.name}).")
+        elif sub == "run" and len(parts) >= 3:
+            tname, tcmd = parts[1], " ".join(parts[2:])
+            t = agi.cron.start_task(tname, command=tcmd)
+            ui.render_response(f"Started task {t.id} (pid={t.pid}).")
+        elif sub == "kill" and len(parts) >= 2:
+            t = agi.cron.kill_task(parts[1])
+            ui.render_response(f"Task {t.id} -> {t.status}.")
+        elif sub == "pause" and len(parts) >= 2:
+            j = agi.cron.pause_job(parts[1])
+            ui.render_response(f"Paused job {j.id}.")
+        elif sub == "resume" and len(parts) >= 2:
+            j = agi.cron.resume_job(parts[1])
+            ui.render_response(f"Resumed job {j.id}.")
+        elif sub == "rm" and len(parts) >= 2:
+            agi.cron.remove_job(parts[1])
+            ui.render_response(f"Removed job {parts[1]}.")
+        else:
+            ui.render_error("Usage: /cron [list|tasks|add <sec> <name> <cmd>|run <name> <cmd>|kill <id>|pause <id>|resume <id>|rm <id>]")
+        return True
+    if cmd_low == "/sessions":
+        sessions = agi.list_sessions()
+        ui.render_response(
+            f"Current: {agi.session_id}\nSaved sessions: {', '.join(sessions) if sessions else '(none)'}"
+        )
+        return True
+    if cmd_low == "/save":
+        p = agi.save_session(arg or None)
+        ui.render_response(f"Saved session '{agi.session_id}' to {p}.")
+        return True
+    if cmd_low == "/resume":
+        if not arg:
+            ui.render_error("Usage: /resume <session_id>")
+            return True
+        hist = agi.load_session(arg)
+        ui.render_response(f"Resumed session '{agi.session_id}' ({len(hist)} messages).")
+        return True
+    if cmd_low == "/stream":
+        if not arg:
+            ui.render_error("Usage: /stream <prompt>")
+            return True
+        ui.out.write(f"\n{ui._c(_Ansi.CYAN + _Ansi.BOLD, 'agi')} {ui._c(_Ansi.DIM, '[streaming]')}\n")
+        for chunk in agi.stream(arg):
+            ui.out.write(chunk)
+            ui.out.flush()
+        ui.out.write("\n\n")
+        ui.out.flush()
+        return True
+    if cmd_low == "/plugin":
+        parts = arg.split()
+        sub = parts[0].lower() if parts else "list"
+        if sub == "list":
+            plugs = agi.plugins.list_plugins()
+            if not plugs:
+                ui.render_response("No plugins installed.")
+            else:
+                lines = [
+                    f"{p.manifest.name} ({p.manifest.version}) | {'enabled' if p.enabled else 'disabled'} | "
+                    f"skills={[s.name for s in p.loaded_skills]}"
+                    for p in plugs
+                ]
+                ui.render_response("\n".join(lines))
+        elif sub == "install" and len(parts) >= 2:
+            plug = agi.plugins.install_plugin(parts[1], name=parts[2] if len(parts) >= 3 else None)
+            ui.render_response(
+                f"Installed plugin '{plug.manifest.name}' with skills {[s.name for s in plug.loaded_skills]}."
+            )
+        elif sub == "enable" and len(parts) >= 2:
+            plug = agi.plugins.enable_plugin(parts[1])
+            ui.render_response(f"Enabled plugin '{plug.manifest.name}'.")
+        elif sub == "disable" and len(parts) >= 2:
+            plug = agi.plugins.disable_plugin(parts[1])
+            ui.render_response(f"Disabled plugin '{plug.manifest.name}'.")
+        elif sub == "rm" and len(parts) >= 2:
+            agi.plugins.uninstall_plugin(parts[1])
+            ui.render_response(f"Uninstalled plugin '{parts[1]}'.")
+        else:
+            ui.render_error("Usage: /plugin [list|install <url|owner/repo|path>|enable <name>|disable <name>|rm <name>]")
+        return True
+    if cmd_low == "/hub":
+        parts = arg.split()
+        sub = parts[0].lower() if parts else "search"
+        if sub == "search":
+            q = " ".join(parts[1:])
+            hits = agi.plugins.hub.search(q)
+            if not hits:
+                ui.render_response("No matching public hub entries (add hub URLs to agi.plugins.hub.hub_urls or pass a direct URL / owner/repo).")
+            else:
+                lines = [f"[{h['kind']}] {h.get('name')} - {h.get('description', '')} ({h.get('url', '')})" for h in hits]
+                ui.render_response("\n".join(lines))
+        elif sub == "install" and len(parts) >= 2:
+            src = parts[1]
+            if src.lower().endswith(".md"):
+                sks = agi.plugins.install_skill(src)
+                ui.render_response(f"Installed public skill(s): {[s.name for s in sks]}.")
+            else:
+                plug = agi.plugins.install_plugin(src)
+                ui.render_response(f"Installed public plugin '{plug.manifest.name}'.")
+        else:
+            ui.render_error("Usage: /hub [search <query>|install <url|owner/repo|name>]")
+        return True
+    if cmd_low == "/skill":
+        parts = arg.split()
+        sub = parts[0].lower() if parts else "list"
+        if sub == "list":
+            sks = agi.skill_manager.list()
+            if not sks:
+                ui.render_response("No skills registered.")
+            else:
+                lines = [f"{s.name} | {s.description} | tags={s.tags}" for s in sks]
+                ui.render_response("\n".join(lines))
+        elif sub == "show" and len(parts) >= 2:
+            sk = agi.skill_manager.get(parts[1])
+            ui.render_response(sk.to_prompt_block() if sk else f"Skill '{parts[1]}' not found.")
+        elif sub == "create" and len(parts) >= 3:
+            sname = parts[1]
+            rest = " ".join(parts[2:])
+            desc, _, inst = rest.partition("::")
+            sk = agi.skill_manager.create(sname, desc.strip(), inst.strip() or desc.strip())
+            ui.render_response(f"Created skill '{sk.name}' at {sk.path}.")
+        elif sub == "update" and len(parts) >= 3:
+            sname = parts[1]
+            inst = " ".join(parts[2:])
+            sk = agi.skill_manager.update(sname, instructions=inst)
+            ui.render_response(f"Updated skill '{sk.name}'.")
+        elif sub == "rm" and len(parts) >= 2:
+            ok = agi.skill_manager.remove(parts[1])
+            ui.render_response(f"Removed skill '{parts[1]}': {ok}.")
+        elif sub == "fetch" and len(parts) >= 2:
+            sks = agi.skill_manager.fetch(parts[1], name=parts[2] if len(parts) >= 3 else None)
+            ui.render_response(f"Fetched skill(s): {[s.name for s in sks]}.")
+        else:
+            ui.render_error("Usage: /skill [list|show <name>|create <name> <desc> :: <inst>|update <name> <inst>|rm <name>|fetch <url|owner/repo>]")
+        return True
+    if cmd_low == "/help":
+        base = agi.chat("/help").text
+        extra = (
+            "\n  /tools            - List all registered agent tools\n"
+            "  /learn <text|file>- Ingest knowledge into shared RAG\n"
+            "  /graph <goal>     - Run Artex GraphMap plan & execute\n"
+            "  /cron <subcmd>    - Manage cron jobs & background tasks\n"
+            "  /plugin <subcmd>  - Manage Antigravity/Claude plugins\n"
+            "  /skill <subcmd>   - Create, update, fetch & remove skills\n"
+            "  /hub <subcmd>     - Search & install public skills/plugins (no login)\n"
+            "  /sessions         - List saved chat sessions\n"
+            "  /save [id]        - Save current chat session\n"
+            "  /resume <id>      - Resume a saved chat session\n"
+            "  /stream <prompt>  - Stream response tokens live\n"
+            "  /exit             - Quit terminal UI"
+        )
+        ui.render_response(base + extra)
+        return True
+    return False
+
+
+def _setup_readline(inp: IO[str]) -> None:
+    if not (hasattr(inp, "isatty") and inp.isatty()):
+        return
+    try:
+        import readline
+
+        commands = [
+            "/help", "/tools", "/learn", "/graph", "/cron", "/plugin", "/skill", "/hub",
+            "/sessions", "/save", "/resume", "/stream",
+            "/plan", "/rag", "/kg", "/skills", "/distill", "/stats", "/sys", "/clear", "/exit",
+        ]
+
+        def _completer(text: str, state: int) -> str | None:
+            matches = [c for c in commands if c.startswith(text)]
+            return matches[state] if state < len(matches) else None
+
+        readline.set_completer(_completer)
+        readline.parse_and_bind("tab: complete")
+    except Exception:
+        pass
+
+
+def run_repl(
+    agi: AGIAgent,
+    *,
+    ui: TerminalUI | None = None,
+    stdin: IO[str] | None = None,
+) -> int:
+    renderer = ui or TerminalUI()
+    inp = stdin or sys.stdin
+    _setup_readline(inp)
+    renderer.banner(agi)
+
+    while True:
+        try:
+            if hasattr(inp, "isatty") and inp.isatty():
+                renderer.out.write(renderer._c(_Ansi.BOLD + _Ansi.BLUE, "you> "))
+                renderer.out.flush()
+            line = inp.readline()
+            if not line:
+                break
+        except (EOFError, KeyboardInterrupt):
+            renderer.out.write("\n")
+            break
+
+        clean = line.strip()
+        if not clean:
+            continue
+        if clean.lower() in ("exit", "quit", "/exit", "/quit"):
+            break
+        if clean.startswith("/") and _handle_cli_command(agi, clean, renderer):
+            continue
+
+        t0 = time.perf_counter()
+        try:
+            res = agi.chat(clean, on_step=renderer.on_step)
+            dt = (time.perf_counter() - t0) * 1000.0
+            renderer.render_response(res.text, elapsed_ms=dt, tool_calls=res.tool_calls_made)
+        except Exception as exc:
+            renderer.render_error(str(exc))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="agi",
+        description="AIEcosystem AGI Terminal UI & CI CLI (Claude Code / OpenCode style)",
+    )
+    p.add_argument("-p", "--prompt", help="Run a single prompt in headless/CI mode and exit")
+    p.add_argument("-i", "--interactive", action="store_true", help="Force interactive Terminal UI REPL")
+    p.add_argument("--workspace", default=".", help="Workspace directory (default: .)")
+    p.add_argument("--lab-dir", default="data/largelab", help="Central LargeLab storage dir")
+    p.add_argument("--model", default=None, help="Override Brain model ID")
+    p.add_argument("--sockfile", default=None, help="Custom Brain Unix socket path")
+    p.add_argument("--auto-start", action="store_true", help="Auto-start aieco-brain if not running")
+    p.add_argument("--no-system-tools", action="store_true", help="Disable desktop/OS automation tools")
+    p.add_argument("--no-coding-tools", action="store_true", help="Disable workspace file/shell tools")
+    p.add_argument("--no-web-tools", action="store_true", help="Disable web_fetch and http_request tools")
+    p.add_argument("--restrict-workspace", action="store_true", help="Restrict file tools inside --workspace")
+    p.add_argument("--ask-tools", action="store_true", help="Prompt before executing shell/write/system tools")
+    p.add_argument("--session", default=None, help="Resume or name a persistent session ID")
+    p.add_argument("--container-image", default=None, help="Attach an isolated container sandbox image")
+    p.add_argument("--json", action="store_true", help="Emit JSON output in headless/CI mode")
+    p.add_argument("--plain", action="store_true", help="Disable ANSI colors")
+    p.add_argument("--version", action="version", version="aiecosystem 0.1.1")
+    return p
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    brain: Any = None,
+    stdin: IO[str] | None = None,
+    stdout: IO[str] | None = None,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    resolved_brain = brain if brain is not None else Brain(
+        sockfile=args.sockfile,
+        auto_start=args.auto_start,
+    )
+    container: ContainerRuntime | None = None
+    if args.container_image:
+        container = ContainerRuntime(ContainerConfig(image=args.container_image))
+
+    out_stream = stdout or sys.stdout
+    in_stream = stdin or sys.stdin
+    ui = TerminalUI(out=out_stream, plain=args.plain or args.json)
+
+    policy = PermissionPolicy(workspace=Path(args.workspace).resolve(), restrict_to_workspace=args.restrict_workspace)
+    if args.ask_tools:
+        for gated in ("run_shell", "write_file", "edit_file", "kill_process", "mouse_click", "key_press", "type_text"):
+            policy.set_rule(gated, "ask")
+        policy.approval_fn = lambda name, targs: ui.confirm_tool(name, targs, in_stream, policy)
+
+    sys_tk = SystemToolkit(workspace=args.workspace, restrict_to_workspace=args.restrict_workspace)
+    agi = AGIAgent(
+        resolved_brain,
+        model=args.model,
+        workspace=args.workspace,
+        lab_dir=args.lab_dir,
+        enable_coding_tools=not args.no_coding_tools,
+        enable_system_tools=not args.no_system_tools,
+        enable_web_tools=not args.no_web_tools,
+        container=container,
+        system_toolkit=sys_tk,
+        policy=policy,
+        session_id=args.session,
+    )
+    if args.session and args.session in agi.list_sessions():
+        agi.load_session(args.session)
+
+    try:
+        prompt_text = args.prompt
+        if prompt_text is None and not args.interactive and not (hasattr(in_stream, "isatty") and in_stream.isatty()):
+            piped = in_stream.read().strip()
+            if piped:
+                prompt_text = piped
+
+        if prompt_text is not None:
+            t0 = time.perf_counter()
+            res = agi.chat(prompt_text, on_step=None if args.json else ui.on_step)
+            dt = round((time.perf_counter() - t0) * 1000.0, 2)
+            if args.json:
+                out_stream.write(
+                    json.dumps(
+                        {
+                            "text": res.text,
+                            "tool_calls_made": res.tool_calls_made,
+                            "elapsed_ms": dt,
+                            "steps": [
+                                {"step": s.step, "tool_calls": len(s.tool_calls)}
+                                for s in res.steps
+                            ],
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                )
+            else:
+                ui.render_response(res.text, elapsed_ms=dt, tool_calls=res.tool_calls_made)
+            out_stream.flush()
+            return 0
+
+        return run_repl(agi, ui=ui, stdin=in_stream)
+    finally:
+        if container is not None:
+            container.stop()
