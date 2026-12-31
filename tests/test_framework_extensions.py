@@ -11,6 +11,8 @@ from typing import Any
 from aiecosystem import (
     END,
     START,
+    AGI,
+    AGIAgent,
     AIEcosystem,
     Agent,
     AgentTeam,
@@ -20,9 +22,12 @@ from aiecosystem import (
     ContainerConfig,
     ContainerMCPServer,
     ContainerRuntime,
+    CronExpression,
+    CronManager,
     EmbeddingResult,
     EvalCase,
     GraphMap,
+    HookRegistry,
     KnowledgeBase,
     KnowledgeGraph,
     LargeLab,
@@ -30,9 +35,14 @@ from aiecosystem import (
     MCPClient,
     MCPServerConfig,
     ModelSet,
+    PermissionPolicy,
+    PluginManager,
     RAGIndex,
+    RegistryHub,
+    SkillManager,
     SkillRegistry,
     StateGraph,
+    SystemToolkit,
     ToolRegistry,
     chunk_text,
     discover_catalog,
@@ -329,6 +339,7 @@ class TestFrameworkExtensions(unittest.TestCase):
             distilled = lab.hub.distill_skill("coding_patterns", min_reward=0.5)
             self.assertIn("coding_patterns", lab.hub.skills)
             self.assertTrue(distilled.description)
+            self.assertTrue((Path(tmp) / "skills" / "coding_patterns" / "SKILL.md").is_file())
 
             # Evaluate agent
             report = lab.evaluate_agent(
@@ -465,8 +476,10 @@ class TestFrameworkExtensions(unittest.TestCase):
                 return 0, f"RAN:{shell_cmd}", ""
             return 1, "", "unsupported"
 
-        with ContainerRuntime(ContainerConfig(image="python:3.12-slim"), runner_fn=_fake_runner) as box:
-            ai = AIEcosystem(brain=mock_brain)
+        with tempfile.TemporaryDirectory() as tmp, ContainerRuntime(
+            ContainerConfig(image="python:3.12-slim"), runner_fn=_fake_runner
+        ) as box:
+            ai = AIEcosystem(brain=mock_brain, workspace_dir=tmp)
             ai.add_container(box)
             ag = ai.agent("box_agent")
             res = ag.run('USE_TOOL:container_exec {"command": "python3 --version"}')
@@ -502,6 +515,437 @@ class TestFrameworkExtensions(unittest.TestCase):
             mcp_agent = Agent(mock_brain, name="mcp_runner", mcp_clients=[mcp])
             mres = mcp_agent.run('USE_TOOL:container_exec {"command": "echo hi"}')
             self.assertIn("ok_exec", mres.text)
+
+    def test_system_toolkit_and_agi_agent(self) -> None:
+        mock_brain = _MockBrain()
+        seen_sys_cmds: list[list[str]] = []
+
+        def _fake_sys_runner(cmd: list[str], stdin_text: str | None, timeout: float) -> tuple[int, str, str]:
+            seen_sys_cmds.append(cmd)
+            name = Path(cmd[0]).name
+            if name in ("grim", "scrot", "gnome-screenshot", "import", "screencapture"):
+                Path(cmd[-1]).write_bytes(b"PNGDATA")
+                return 0, "", ""
+            if name in ("ffmpeg", "fswebcam"):
+                Path(cmd[-1]).write_bytes(b"JPGDATA")
+                return 0, "", ""
+            if name == "xinput":
+                return 0, "Virtual core keyboard\tid=3", ""
+            if name in ("wl-paste", "xclip", "xsel", "pbpaste"):
+                return 0, "copied-text", ""
+            if name == "ps":
+                return 0, "  PID  PPID COMMAND         %CPU %MEM\n  101     1 python3          1.2  0.5\n", ""
+            if name == "xdotool" and "getactivewindow" in cmd:
+                return 0, "Terminal - bash", ""
+            if name in ("wmctrl", "xrandr", "ss"):
+                return 0, "ok-output", ""
+            if name in ("arecord", "parecord"):
+                Path(cmd[-1]).write_bytes(b"WAVDATA")
+                return 0, "", ""
+            return 0, "ok", ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            lab_dir = Path(tmp) / "lab"
+
+            sys_tk = SystemToolkit(workspace=ws, runner_fn=_fake_sys_runner)
+            self.assertGreaterEqual(sys_tk.system_info()["cpu_count"], 1)
+            self.assertEqual(sys_tk.notify("Alert", "Build finished")["status"], "sent")
+            self.assertEqual(sys_tk.screenshot("shot.png").to_bytes(), b"PNGDATA")
+            self.assertEqual(sys_tk.camera_capture("cam.jpg").to_bytes(), b"JPGDATA")
+            self.assertEqual(sys_tk.mouse_move(100, 200)["x"], 100)
+            self.assertEqual(sys_tk.mouse_click("left", x=10, y=20)["status"], "clicked")
+            self.assertEqual(sys_tk.key_press("Return")["key"], "Return")
+            self.assertEqual(sys_tk.type_text("hello")["length"], 5)
+            self.assertIn("Virtual core keyboard", sys_tk.keystroke_detect()["events"][0])
+            self.assertEqual(sys_tk.clipboard_get(), "copied-text")
+            self.assertEqual(sys_tk.clipboard_set("abc")["status"], "copied")
+            self.assertTrue(sys_tk.audio_record("mic.wav", duration_sec=1.0).is_file())
+            self.assertEqual(sys_tk.play_audio("mic.wav")["status"], "played")
+            self.assertEqual(sys_tk.speak("hello world")["status"], "spoken")
+            self.assertEqual(sys_tk.list_processes()[0]["command"], "python3")
+            self.assertEqual(sys_tk.active_window(), "Terminal - bash")
+            self.assertEqual(sys_tk.list_windows(), ["ok-output"])
+            self.assertEqual(sys_tk.screen_resolution(), "ok-output")
+            self.assertIn("hostname", sys_tk.network_info())
+            self.assertEqual(sys_tk.open_url("https://example.com")["status"], "opened")
+            self.assertIsNotNone(sys_tk.which("python3"))
+
+            # Coding tools
+            sys_tk.write_file("hello.py", "print('hello')\n")
+            sys_tk.edit_file("hello.py", "hello", "world")
+            self.assertIn("world", sys_tk.read_file("hello.py"))
+            self.assertEqual(len(sys_tk.search_code("world")), 1)
+
+            # AGIAgent (Claude Code + Hermes style)
+            self.assertIs(AGI, AGIAgent)
+            agi = AGIAgent(mock_brain, workspace=ws, lab_dir=lab_dir, system_toolkit=sys_tk)
+            self.assertIn("Available commands", agi.chat("/help").text)
+            self.assertIn("1.", agi.chat("/plan Build a CLI").text)
+            self.assertIn("cpu_count", agi.chat("/sys").text)
+
+            r_tool = agi.chat('USE_TOOL:read_file {"path": "hello.py"}')
+            self.assertIn("world", r_tool.text)
+
+            r_sub = agi.chat('USE_TOOL:spawn_subagent {"role": "reviewer", "task": "Review hello.py"}')
+            self.assertIn("ECHO", r_sub.text)
+
+            g_res = agi.plan_and_execute("Audit workspace").compile().invoke({"input": "Audit workspace"})
+            self.assertIn("ECHO", g_res.state["output"])
+
+    def test_agi_terminal_ui_and_ci_cli_modes(self) -> None:
+        import io
+        from aiecosystem import cli_main
+
+        mock_brain = _MockBrain()
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            (ws / "demo.txt").write_text("hello cli", encoding="utf-8")
+            lab_dir = Path(tmp) / "lab"
+
+            # 1. CI / Headless --json mode
+            out_json = io.StringIO()
+            rc = cli_main(
+                ["--workspace", str(ws), "--lab-dir", str(lab_dir), "--json", "-p", 'USE_TOOL:read_file {"path": "demo.txt"}'],
+                brain=mock_brain,
+                stdout=out_json,
+            )
+            self.assertEqual(rc, 0)
+            parsed = json.loads(out_json.getvalue())
+            self.assertIn("hello cli", parsed["text"])
+            self.assertEqual(parsed["tool_calls_made"], 1)
+
+            # 2. Interactive Terminal UI REPL mode
+            fake_in = io.StringIO("/help\n/tools\n/graph Audit demo\nHello AGI\n/exit\n")
+            fake_out = io.StringIO()
+            rc2 = cli_main(
+                ["--workspace", str(ws), "--lab-dir", str(lab_dir), "--plain", "-i"],
+                brain=mock_brain,
+                stdin=fake_in,
+                stdout=fake_out,
+            )
+            self.assertEqual(rc2, 0)
+            rendered = fake_out.getvalue()
+            self.assertIn("AIEcosystem AGI Terminal", rendered)
+            self.assertIn("Active tools", rendered)
+            self.assertIn("GraphMap:", rendered)
+            self.assertIn("ECHO", rendered)
+
+    def test_cron_manager_scheduler_tasks_kill_and_cli(self) -> None:
+        import io
+        from datetime import datetime
+        from aiecosystem import cli_main
+
+        # CronExpression parsing
+        expr = CronExpression("*/15 9-17 * * 1-5")
+        self.assertTrue(expr.matches(datetime(2026, 12, 31, 10, 30)))  # Thursday
+        self.assertFalse(expr.matches(datetime(2026, 12, 31, 10, 31)))
+
+        mock_brain = _MockBrain()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "cron.sqlite"
+            cm = CronManager(db_path=db, workspace=tmp)
+            job = cm.schedule(
+                "heartbeat",
+                command="echo tick_ok",
+                interval_seconds=10.0,
+                metadata={"owner": "sre", "priority": "high"},
+                tags=["health"],
+            )
+            self.assertEqual(job.metadata["owner"], "sre")
+
+            # Reload from SQLite
+            cm2 = CronManager(db_path=db, workspace=tmp)
+            self.assertIsNotNone(cm2.get_job(job.id))
+            self.assertEqual(cm2.get_job(job.id).metadata["priority"], "high")  # type: ignore[union-attr]
+
+            # Tick due job
+            launched = cm2.tick(now=(job.next_run_at or 0.0) + 1.0)
+            self.assertEqual(len(launched), 1)
+            time.sleep(0.15)
+            self.assertIn("tick_ok", launched[0].stdout)
+
+            # Start long-running task & kill it cleanly
+            bg = cm2.start_task("sleeper", command="sleep 30", metadata={"env": "test"})
+            self.assertEqual(bg.status, "running")
+            killed = cm2.kill_task(bg.id)
+            self.assertEqual(killed.status, "killed")
+
+            # Pause / resume / remove
+            cm2.pause_job(job.id)
+            self.assertFalse(cm2.get_job(job.id).enabled)  # type: ignore[union-attr]
+            cm2.resume_job(job.id)
+            self.assertTrue(cm2.get_job(job.id).enabled)  # type: ignore[union-attr]
+            cm2.remove_job(job.id)
+            self.assertIsNone(cm2.get_job(job.id))
+
+            # CLI /cron commands
+            fake_in = io.StringIO("/cron add 60 ping echo pong\n/cron list\n/cron run bg sleep 10\n/cron tasks\n/exit\n")
+            fake_out = io.StringIO()
+            rc = cli_main(
+                ["--workspace", tmp, "--lab-dir", tmp, "--plain", "-i"],
+                brain=mock_brain,
+                stdin=fake_in,
+                stdout=fake_out,
+            )
+            self.assertEqual(rc, 0)
+            out_txt = fake_out.getvalue()
+            self.assertIn("Scheduled job", out_txt)
+            self.assertIn("Started task", out_txt)
+            # Clean up any still-running background task from CLI test
+            for t in cm2.list_tasks(status="running"):
+                cm2.kill_task(t.id)
+
+    def test_policy_hooks_web_fetch_diffs_and_sessions(self) -> None:
+        import io
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from aiecosystem import AIEcosystemError, cli_main, web_fetch
+
+        mock_brain = _MockBrain()
+
+        # 1. Local HTTPServer for pure-stdlib web_fetch
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = b"<html><head><title>Test Page</title></head><body><h1>Hello Web</h1><script>bad()</script></body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            fetched = web_fetch(f"http://127.0.0.1:{srv.server_address[1]}/")
+            self.assertEqual(fetched["title"], "Test Page")
+            self.assertIn("Hello Web", fetched["text"])
+            self.assertNotIn("bad()", fetched["text"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            lab_dir = Path(tmp) / "lab"
+
+            # 2. PermissionPolicy & HookRegistry & workspace restriction
+            policy = PermissionPolicy(workspace=ws, restrict_to_workspace=True)
+            policy.set_rule("run_shell", "deny")
+            with self.assertRaises(AIEcosystemError):
+                policy.check_path("/etc/passwd")
+
+            hooks = HookRegistry()
+            hooks.on_post_tool(lambda name, args, out: f"HOOKED:{out}")
+
+            sys_tk = SystemToolkit(workspace=ws, restrict_to_workspace=True)
+            sys_tk.write_file("a.py", "x = 1\n")
+            edit_res = sys_tk.edit_file("a.py", "x = 1", "x = 2")
+            self.assertIn("-x = 1", edit_res["diff"])
+            self.assertIn("+x = 2", edit_res["diff"])
+
+            agi = AGIAgent(
+                mock_brain,
+                workspace=ws,
+                lab_dir=lab_dir,
+                system_toolkit=sys_tk,
+                policy=policy,
+                hooks=hooks,
+            )
+            denied = agi.chat('USE_TOOL:run_shell {"command": "echo hi"}')
+            self.assertIn("Permission denied", denied.text)
+            hooked = agi.chat('USE_TOOL:read_file {"path": "a.py"}')
+            self.assertIn("HOOKED:", hooked.text)
+
+            # 3. Session persistence & CLI /save /sessions /resume
+            agi.save_session("s1")
+            self.assertIn("s1", agi.list_sessions())
+            agi.agent.memory.clear()
+            loaded = agi.load_session("s1")
+            self.assertGreaterEqual(len(loaded), 2)
+
+            fake_in = io.StringIO("/save s_cli\n/sessions\n/resume s_cli\n/exit\n")
+            fake_out = io.StringIO()
+            rc = cli_main(
+                ["--workspace", str(ws), "--lab-dir", str(lab_dir), "--plain", "-i"],
+                brain=mock_brain,
+                stdin=fake_in,
+                stdout=fake_out,
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("Resumed session 's_cli'", fake_out.getvalue())
+
+    def test_plugin_manager_and_public_zero_login_registry_hub(self) -> None:
+        import io
+        import zipfile
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from aiecosystem import cli_main
+
+        # Build an in-memory public plugin.zip
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr(
+                "demo_plug/plugin.json",
+                json.dumps({"name": "demo_plug", "version": "1.0.0", "description": "Demo public plugin"}),
+            )
+            zf.writestr(
+                "demo_plug/skills/plug_skill/SKILL.md",
+                "---\nname: plug_skill\ndescription: Skill inside public plugin\ntags: [demo]\n---\nFollow plugin steps.",
+            )
+        plugin_zip_bytes = zip_buf.getvalue()
+        skill_md_bytes = (
+            b"---\nname: public_audit\ndescription: Public zero-login audit skill\ntags: [audit]\n---\nAudit everything."
+        )
+
+        class _HubHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                port = self.server.server_address[1]  # type: ignore[attr-defined]
+                if self.path == "/hub.json":
+                    payload = json.dumps(
+                        {
+                            "skills": [
+                                {
+                                    "name": "public_audit",
+                                    "description": "Public audit skill",
+                                    "url": f"http://127.0.0.1:{port}/public_audit/SKILL.md",
+                                }
+                            ],
+                            "plugins": [
+                                {
+                                    "name": "demo_plug",
+                                    "description": "Demo public plugin",
+                                    "url": f"http://127.0.0.1:{port}/demo_plug.zip",
+                                }
+                            ],
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif self.path == "/public_audit/SKILL.md":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(skill_md_bytes)
+                elif self.path == "/demo_plug.zip":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(plugin_zip_bytes)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _HubHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        mock_brain = _MockBrain()
+        try:
+            port = srv.server_address[1]
+            with tempfile.TemporaryDirectory() as tmp:
+                hub = RegistryHub(hub_urls=[f"http://127.0.0.1:{port}/hub.json"])
+                pm = PluginManager(
+                    plugins_dir=Path(tmp) / "plugins",
+                    skills_dir=Path(tmp) / "skills",
+                    hub=hub,
+                )
+                found = pm.hub.search("audit")
+                self.assertEqual(len(found), 1)
+                self.assertEqual(found[0]["name"], "public_audit")
+
+                # Install public skill by hub name (zero login)
+                sks = pm.install_skill("public_audit")
+                self.assertEqual(sks[0].name, "public_audit")
+                self.assertIn("public_audit", pm.skill_registry)
+
+                # Install public plugin zip by hub name (zero login)
+                plug = pm.install_plugin("demo_plug")
+                self.assertEqual(plug.manifest.name, "demo_plug")
+                self.assertIn("plug_skill", pm.skill_registry)
+
+                pm.disable_plugin("demo_plug")
+                self.assertFalse(pm.plugins["demo_plug"].enabled)
+                pm.enable_plugin("demo_plug")
+                self.assertTrue(pm.plugins["demo_plug"].enabled)
+
+                # Reload from disk and verify persistence
+                pm2 = PluginManager(
+                    plugins_dir=Path(tmp) / "plugins",
+                    skills_dir=Path(tmp) / "skills",
+                )
+                self.assertIn("demo_plug", pm2.plugins)
+                self.assertIn("public_audit", pm2.skill_registry)
+
+                # CLI /plugin list & /hub install
+                fake_in = io.StringIO(
+                    f"/hub install http://127.0.0.1:{port}/demo_plug.zip\n/plugin list\n/plugin disable demo_plug\n/plugin rm demo_plug\n/exit\n"
+                )
+                fake_out = io.StringIO()
+                rc = cli_main(
+                    ["--workspace", tmp, "--lab-dir", tmp, "--plain", "-i"],
+                    brain=mock_brain,
+                    stdin=fake_in,
+                    stdout=fake_out,
+                )
+                self.assertEqual(rc, 0)
+                out_txt = fake_out.getvalue()
+                self.assertIn("Installed public plugin 'demo_plug'", out_txt)
+                self.assertIn("Uninstalled plugin 'demo_plug'", out_txt)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_skill_manager_crud_and_ai_self_modification(self) -> None:
+        import io
+        from aiecosystem import cli_main
+
+        mock_brain = _MockBrain()
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            lab_dir = Path(tmp) / "lab"
+
+            sm = SkillManager(skills_dir=lab_dir / "skills")
+            sk = sm.create("my_skill", "Initial desc", "Step 1", tags=["v1"])
+            self.assertTrue(sk.path is not None and sk.path.is_file())
+
+            sm.update("my_skill", instructions="Step 1 -> Step 2", tags=["v2"])
+            self.assertEqual(sm.get("my_skill").instructions, "Step 1 -> Step 2")  # type: ignore[union-attr]
+
+            # AI agent modifying its own skills via tool calls
+            agi = AGIAgent(mock_brain, workspace=ws, lab_dir=lab_dir)
+            r1 = agi.chat('USE_TOOL:skill_create {"name": "self_skill", "description": "AI created", "instructions": "Do A"}')
+            self.assertIn("self_skill", r1.text)
+            r2 = agi.chat('USE_TOOL:skill_update {"name": "self_skill", "instructions": "Do A then B"}')
+            self.assertIn("self_skill", r2.text)
+            self.assertEqual(agi.skill_manager.get("self_skill").instructions, "Do A then B")  # type: ignore[union-attr]
+            r3 = agi.chat('USE_TOOL:skill_remove {"name": "self_skill"}')
+            self.assertIn("true", r3.text.lower())
+            self.assertIsNone(agi.skill_manager.get("self_skill"))
+
+            # CLI /skill commands
+            fake_in = io.StringIO(
+                "/skill create cli_sk CLI desc :: CLI inst\n/skill update cli_sk Updated inst\n/skill show cli_sk\n/skill rm cli_sk\n/exit\n"
+            )
+            fake_out = io.StringIO()
+            rc = cli_main(
+                ["--workspace", str(ws), "--lab-dir", str(lab_dir), "--plain", "-i"],
+                brain=mock_brain,
+                stdin=fake_in,
+                stdout=fake_out,
+            )
+            self.assertEqual(rc, 0)
+            out_txt = fake_out.getvalue()
+            self.assertIn("Created skill 'cli_sk'", out_txt)
+            self.assertIn("Updated skill 'cli_sk'", out_txt)
+            self.assertIn("Updated inst", out_txt)
+            self.assertIn("Removed skill 'cli_sk': True", out_txt)
 
 
 if __name__ == "__main__":
