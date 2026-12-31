@@ -27,6 +27,10 @@ classifiers = [
 ]
 dependencies = []
 
+[project.scripts]
+agi = "aiecosystem.cli:main"
+aieco-agi = "aiecosystem.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/tuhin-su/aiecosystem-python"
 Repository = "https://github.com/tuhin-su/aiecosystem-python"
