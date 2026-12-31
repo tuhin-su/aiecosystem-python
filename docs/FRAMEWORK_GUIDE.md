@@ -25,7 +25,9 @@
 - [8. Artex-Style GraphMap Engine (`GraphMap`)](#8-artex-style-graphmap-engine-graphmap)
 - [9. AI LargeLab Central Learning & LoRA Training (`LargeLab`)](#9-ai-largelab-central-learning--lora-training-largelab)
 - [10. Container Sandbox & MCP Integration (`ContainerRuntime`, `MCPClient`)](#10-container-sandbox--mcp-integration-containerruntime-mcpclient)
-- [11. Production Best Practices & Packaging](#11-production-best-practices--packaging)
+- [11. Core AGI Agent & OS Capabilities (`AGIAgent`, `SystemToolkit`)](#11-core-agi-agent--os-capabilities-agiagent-systemtoolkit)
+- [12. Terminal UI / CI CLI (`agi`), Cron, Policy, Hooks & Web Tools](#12-terminal-ui--ci-cli-agi-cron-policy-hooks--web-tools)
+- [13. Production Best Practices & Packaging](#13-production-best-practices--packaging)
 
 ---
 
@@ -313,6 +315,19 @@ print(registry.match("security path traversal", top_k=3))
 print(registry.system_summary())
 ```
 
+### Persistent `SkillManager` (Create, Update, Fetch & AI Self-Modification)
+
+`SkillManager` persists skills as `skills/<name>/SKILL.md` and exposes `skill_list`, `skill_get`, `skill_create`, `skill_update`, `skill_remove`, and `skill_fetch` to `AGIAgent` and `AIEcosystem` so agents can create, update, and remove their own skills:
+
+```python
+from aiecosystem import SkillManager
+
+sm = SkillManager(skills_dir="data/largelab/skills")
+sm.create("fast_sql", "Optimize SQLite queries.", "Use indexes and WAL mode.", tags=["sql"])
+sm.update("fast_sql", instructions="Use covering indexes, WAL mode, and parameterized queries.")
+sm.remove("fast_sql")
+```
+
 ---
 
 ## 7. Autonomous Agents, Tools & Teams (`Agent`, `AgentTeam`, `@tool`)
@@ -532,7 +547,89 @@ You can also expose `ContainerRuntime` itself as a stdio JSON-RPC 2.0 MCP server
 
 ---
 
-## 11. Production Best Practices & Packaging
+## 11. Core AGI Agent & OS Capabilities (`AGIAgent`, `SystemToolkit`)
+
+`AGIAgent` (aliased as `AGI`, or `ai.agi()` / `brain.agi()`) is the flagship Claude Code + Hermes-style autonomous agent with:
+- **Chat, Streaming & Terminal REPL**: `agi.chat(...)`, `agi.stream(...)`, `agi.repl()`.
+- **Slash Commands**: `/help`, `/plan <goal>`, `/rag <query>`, `/kg <query>`, `/skills`, `/distill <name>`, `/stats`, `/sys`, `/clear`.
+- **Workspace Coding Tools**: `read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`, `run_shell`.
+- **Built-In OS & Hardware Tools (`SystemToolkit`)**: `system_info`, `notify`, `take_screenshot`, `camera_capture`, `mouse_move`, `mouse_click`, `key_press`, `type_text`, `keystroke_detect`, `clipboard_get`, `clipboard_set`, `audio_record`, `play_audio`, `speak`, `list_processes`, `kill_process`, `active_window`, `list_windows`, `screen_resolution`, `network_info`, `open_url`, `which`.
+- **Subagents & GraphMap**: `spawn_subagent(role, task)` and `agi.plan_and_execute(goal)`.
+
+```python
+from aiecosystem import AIEcosystem
+
+with AIEcosystem(auto_start=True, workspace_dir="data/largelab") as ai:
+    agi = ai.agi("lead", workspace=".")
+    print(agi.chat("/sys").text)
+    print(agi.chat("Inspect the workspace and summarize the main modules.").text)
+```
+
+---
+
+## 12. Terminal UI / CI CLI (`agi`), Cron, Policy, Hooks & Web Tools
+
+### Terminal UI & Headless CI Mode
+
+```bash
+# Interactive Claude Code / OpenCode style Terminal UI
+agi --workspace . --auto-start
+python3 -m aiecosystem --ask-tools --restrict-workspace
+
+# Headless / CI mode with JSON output
+agi -p "Audit app.py and report issues" --json
+echo "Summarize README.md" | agi --plain
+```
+
+### Cron Scheduler & Background Task Manager (`CronManager`)
+
+```python
+from aiecosystem import CronManager
+
+cm = CronManager(db_path="data/largelab/cron.sqlite", workspace=".")
+job = cm.schedule("nightly_check", command="pytest -q", cron="0 2 * * *", metadata={"owner": "ci"})
+bg = cm.start_task("worker", command="python3 worker.py", metadata={"env": "prod"})
+cm.kill_task(bg.id)
+```
+
+### Permission Policy, Workspace Guardrails, Hooks & Web Tools
+
+```python
+from aiecosystem import Agent, Brain, HookRegistry, PermissionPolicy, web_tools
+
+brain = Brain(auto_start=True)
+policy = PermissionPolicy(workspace=".", restrict_to_workspace=True)
+policy.set_rule("run_shell", "ask")
+policy.approval_fn = lambda name, args: input(f"Allow {name}? [y/N] ").lower() == "y"
+
+hooks = HookRegistry()
+hooks.on_pre_tool(lambda name, args: args)
+hooks.on_post_tool(lambda name, args, out: out)
+
+agent = Agent(brain, tools=web_tools(), policy=policy, hooks=hooks)
+```
+
+### Plugin Manager & Public Zero-Login Registry Hub (`PluginManager`, `RegistryHub`)
+
+Compatible with Antigravity/Claude `plugin.json` and `SKILL.md` bundles. Downloads and activates public skills/plugins with **zero login**:
+
+```python
+from aiecosystem import PluginManager, RegistryHub
+
+hub = RegistryHub(hub_urls=["https://example.com/aieco_hub.json"])
+pm = PluginManager(plugins_dir="data/largelab/plugins", skills_dir="data/largelab/skills", hub=hub)
+
+# Search public hub, install from URL or GitHub shorthand (owner/repo), or toggle plugins
+print(pm.hub.search("security"))
+pm.install_skill("https://raw.githubusercontent.com/owner/repo/main/skills/audit/SKILL.md")
+plug = pm.install_plugin("owner/public-plugin@main")
+pm.disable_plugin(plug.manifest.name)
+pm.enable_plugin(plug.manifest.name)
+```
+
+---
+
+## 13. Production Best Practices & Packaging
 
 - **Thread Safety**: `BrainConfigManager`, `ModelRegistry`, `RAGIndex`, `KnowledgeGraph`, and `CentralLearningHub` all use `threading.RLock()` and `sqlite3(..., timeout=30.0)` so parallel `ModelSet.ask_all(parallel=True)`, `ToolRegistry.execute_batch(parallel=True)`, and `GraphMap` supersteps are safe.
 - **Secret Isolation**: External provider API keys registered via `brain.models.register_external(..., api_key=...)` are stored in `config/secrets.json` with `0o600` permissions, never in `config.json`.
