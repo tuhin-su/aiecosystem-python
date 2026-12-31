@@ -422,7 +422,14 @@ def encode_image_input(image: Any, mime_type: str = "image/png") -> tuple[str, s
         return "image/png", base64.b64encode(raw).decode("ascii")
     if isinstance(image, (ImageResult, UpscaleResult)):
         detected = _mime_from_path(image.output_path, mime_type)
-        return detected, base64.b64encode(image.to_bytes()).decode("ascii")
+        cached = getattr(image, "_cached_b64", None)
+        if not isinstance(cached, str):
+            cached = base64.b64encode(image.to_bytes()).decode("ascii")
+            try:
+                object.__setattr__(image, "_cached_b64", cached)
+            except Exception:
+                pass
+        return detected, cached
     if isinstance(image, (bytes, bytearray, memoryview)):
         return mime_type, base64.b64encode(bytes(image)).decode("ascii")
     if isinstance(image, Path) or (isinstance(image, str) and not image.startswith("data:") and len(image) < 512 and Path(image).is_file()):

@@ -431,123 +431,6 @@ class Agent:
 
             self.tools.register(activate_skill)
 
-        if self.brain is not None:
-            brain_ref = self.brain
-
-            @tool(
-                name="brain_models",
-                description="Fallback tool: list live AIEcosystem Brain models and LoRAs (prefer internal <aieco_delegate> first when available).",
-            )
-            def brain_models() -> dict[str, Any]:
-                topo = brain_ref.topology()
-                ps = brain_ref.ps()
-                loras = brain_ref.loras(compatible_only=True)
-                models = [
-                    {
-                        "id": m.get("id"),
-                        "capabilities": m.get("capabilities") or [],
-                        "backend": m.get("backend"),
-                        "is_primary": bool(m.get("is_primary", False)),
-                    }
-                    for m in (topo.get("models") or [])
-                    if isinstance(m, dict)
-                ]
-                return {
-                    "active_model": ps.get("active_model"),
-                    "primary_model": ps.get("primary_model"),
-                    "models": models,
-                    "loras": [l.get("name") for l in loras if isinstance(l, dict) and l.get("name")],
-                }
-
-            @tool(
-                name="brain_call_model",
-                description="Fallback tool: call/test an internal Brain model by ID if <aieco_delegate> was not used.",
-            )
-            def brain_call_model(
-                model: str,
-                prompt: str = "Reply with OK and your model role.",
-                image_path: str = "",
-                disable_thinking: bool = True,
-            ) -> dict[str, Any]:
-                import tempfile
-                import zlib
-
-                def _resolve_img_input() -> Any:
-                    if image_path:
-                        p = Path(image_path).expanduser()
-                        if not p.is_file():
-                            raise AIEcosystemError(f"Image file not found: {image_path}")
-                        return p
-                    # Minimal 64x64 solid-blue RGB PNG for zero-arg model self-tests
-                    w, h = 64, 64
-                    row = b"\x00" + (b"\x40\x80\xff" * w)
-                    raw = row * h
-                    def _chunk(tag: bytes, data: bytes) -> bytes:
-                        import struct
-                        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-                    import struct
-                    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
-                    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b"")
-
-                t_start = time.perf_counter()
-                info = brain_ref.models.get(model)
-                caps = set(info.capabilities) if info else set()
-                if "embeddings" in caps:
-                    res = brain_ref.embed(prompt, model=model)
-                    return {
-                        "model": model,
-                        "status": "ok",
-                        "ms": round((time.perf_counter() - t_start) * 1000),
-                        "dimensions": res.dimensions,
-                    }
-                if "ocr" in caps and "chat" not in caps:
-                    res = brain_ref.ocr(_resolve_img_input(), prompt=prompt, model=model)
-                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "text": res.text[:300]}
-                if "image_generation" in caps:
-                    img = brain_ref.generate_image(prompt, model=model, width=512, height=512)
-                    with tempfile.NamedTemporaryFile(prefix="aieco_gen_", suffix=".png", delete=False) as tf:
-                        tf.write(img.bytes_data)
-                        saved_path = tf.name
-                    return {
-                        "model": model,
-                        "status": "ok",
-                        "ms": round((time.perf_counter() - t_start) * 1000),
-                        "bytes": len(img.bytes_data),
-                        "image_path": saved_path,
-                    }
-                if "upscale" in caps or "image_upscale" in caps:
-                    up = brain_ref.upscale(_resolve_img_input(), model=model)
-                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "bytes": len(up.bytes_data)}
-                if "segmentation" in caps:
-                    seg = brain_ref.segment(_resolve_img_input(), model=model)
-                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "keys": list(seg.keys())}
-                if "visual_features" in caps:
-                    feat = brain_ref.features(_resolve_img_input(), model=model)
-                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "keys": list(feat.keys())}
-                if "text_encoder" in caps or "vae" in caps:
-                    return {"model": model, "status": "asset_only", "capabilities": list(caps)}
-                imgs = [_resolve_img_input()] if image_path else None
-                res = brain_ref.chat(
-                    prompt,
-                    model=model,
-                    images=imgs,
-                    internal_brain=False,
-                    disable_thinking=disable_thinking,
-                    max_tokens=1024,
-                    extra_params={"promote_primary": False},
-                )
-                return {
-                    "model": model,
-                    "status": "ok",
-                    "ms": round((time.perf_counter() - t_start) * 1000),
-                    "text": res.text[:400],
-                }
-
-            for bt in (brain_models, brain_call_model):
-                t_obj = getattr(bt, "_aieco_tool", bt)
-                if self.tools.get(t_obj.name) is None:
-                    self.tools.register(bt)
-
         if enable_multimodal_tools and self.brain is not None:
             brain_ref = self.brain
 
@@ -626,8 +509,6 @@ class Agent:
         seen: set[str] = set()
         candidates = [
             "list_tools",
-            "brain_models",
-            "brain_call_model",
             *self.core_tools,
             *self._recent_tool_names[-self.recent_tools_limit :],
             *self._discovered_tool_names,

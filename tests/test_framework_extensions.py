@@ -702,8 +702,9 @@ class TestFrameworkExtensions(unittest.TestCase):
             self.assertIsNotNone(initial_tools)
             initial_names = [t["function"]["name"] for t in initial_tools]  # type: ignore[index]
             self.assertEqual(initial_names[0], "list_tools")
-            self.assertLessEqual(len(initial_names), 12)
-            self.assertIn("brain_models", initial_names)
+            self.assertLessEqual(len(initial_names), 10)
+            self.assertNotIn("brain_models", initial_names)
+            self.assertNotIn("brain_call_model", initial_names)
             self.assertIn("spawn_subagent", agi.agent._recent_tool_names)
 
             # list_tools supports pagination (10 per page) and keyword filtering

@@ -155,7 +155,7 @@ class AGIAgent:
         prompt = system_prompt or (
             "You are AIEcosystem AGI, a fast local coding and system assistant. "
             "Answer directly when no tool is needed. "
-            "For internal peer models, ALWAYS prioritize <aieco_delegate> first (in-process); use brain_models/brain_call_model only as fallback. "
+            "All peer model calls run internally inside Brain via <aieco_delegate>—never use agent tools to list or call models. "
             f"You have {len(tools)}+ tools available (10 per page): call list_tools(page=1) to browse or filter them."
         )
         self.agent = Agent(
@@ -176,7 +176,7 @@ class AGIAgent:
             policy=self.policy,
             hooks=self.hooks,
             lazy_tools=True,
-            core_tools=("read_file", "write_file", "edit_file", "list_dir", "search_code", "run_shell", "brain_models", "brain_call_model"),
+            core_tools=("read_file", "write_file", "edit_file", "list_dir", "search_code", "run_shell"),
             recent_tools_limit=5,
             **chat_params,
         )
