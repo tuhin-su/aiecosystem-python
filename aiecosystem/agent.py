@@ -469,6 +469,26 @@ class Agent:
                 image_path: str = "",
                 disable_thinking: bool = True,
             ) -> dict[str, Any]:
+                import tempfile
+                import zlib
+
+                def _resolve_img_input() -> Any:
+                    if image_path:
+                        p = Path(image_path).expanduser()
+                        if not p.is_file():
+                            raise AIEcosystemError(f"Image file not found: {image_path}")
+                        return p
+                    # Minimal 64x64 solid-blue RGB PNG for zero-arg model self-tests
+                    w, h = 64, 64
+                    row = b"\x00" + (b"\x40\x80\xff" * w)
+                    raw = row * h
+                    def _chunk(tag: bytes, data: bytes) -> bytes:
+                        import struct
+                        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                    import struct
+                    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+                    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b"")
+
                 t_start = time.perf_counter()
                 info = brain_ref.models.get(model)
                 caps = set(info.capabilities) if info else set()
@@ -481,31 +501,32 @@ class Agent:
                         "dimensions": res.dimensions,
                     }
                 if "ocr" in caps and "chat" not in caps:
-                    if not image_path:
-                        return {"model": model, "status": "skipped", "reason": "ocr requires image_path"}
-                    res = brain_ref.ocr(image_path, prompt=prompt, model=model)
+                    res = brain_ref.ocr(_resolve_img_input(), prompt=prompt, model=model)
                     return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "text": res.text[:300]}
                 if "image_generation" in caps:
                     img = brain_ref.generate_image(prompt, model=model, width=512, height=512)
-                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "bytes": len(img.bytes_data)}
+                    with tempfile.NamedTemporaryFile(prefix="aieco_gen_", suffix=".png", delete=False) as tf:
+                        tf.write(img.bytes_data)
+                        saved_path = tf.name
+                    return {
+                        "model": model,
+                        "status": "ok",
+                        "ms": round((time.perf_counter() - t_start) * 1000),
+                        "bytes": len(img.bytes_data),
+                        "image_path": saved_path,
+                    }
                 if "upscale" in caps or "image_upscale" in caps:
-                    if not image_path:
-                        return {"model": model, "status": "skipped", "reason": "upscale requires image_path"}
-                    up = brain_ref.upscale(image_path, model=model)
+                    up = brain_ref.upscale(_resolve_img_input(), model=model)
                     return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "bytes": len(up.bytes_data)}
                 if "segmentation" in caps:
-                    if not image_path:
-                        return {"model": model, "status": "skipped", "reason": "segmentation requires image_path"}
-                    seg = brain_ref.segment(image_path, model=model)
+                    seg = brain_ref.segment(_resolve_img_input(), model=model)
                     return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "keys": list(seg.keys())}
                 if "visual_features" in caps:
-                    if not image_path:
-                        return {"model": model, "status": "skipped", "reason": "visual_features requires image_path"}
-                    feat = brain_ref.features(image_path, model=model)
+                    feat = brain_ref.features(_resolve_img_input(), model=model)
                     return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "keys": list(feat.keys())}
                 if "text_encoder" in caps or "vae" in caps:
                     return {"model": model, "status": "asset_only", "capabilities": list(caps)}
-                imgs = [image_path] if image_path else None
+                imgs = [_resolve_img_input()] if image_path else None
                 res = brain_ref.chat(
                     prompt,
                     model=model,

@@ -433,6 +433,12 @@ def encode_image_input(image: Any, mime_type: str = "image/png") -> tuple[str, s
         mime = head[5:].split(";")[0] or mime_type
         return mime, b64
     if isinstance(image, str):
+        stripped = image.strip()
+        if len(stripped) < 512 and (
+            stripped.startswith(("/", "./", "../", "~"))
+            or stripped.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"))
+        ):
+            raise AIEcosystemError(f"Image file not found: {image}")
         return mime_type, image
     # Support PIL.Image.Image (or compatible objects) without requiring a Pillow dependency
     if hasattr(image, "save") and hasattr(image, "mode"):
