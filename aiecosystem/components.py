@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -16,59 +18,26 @@ from .catalog import (
     ModelName,
     ProviderName,
     SoulKindName,
+    _load_toml,
     architectures_compatible,
     discover_catalog,
     inspect_safetensors_lora,
 )
 from .types import AIEcosystemError, LogSnapshot, ModelInfo, SoulMemoryEntry, SoulSnapshot
 
-try:
-    import tomllib  # Python 3.11+
-except ImportError:  # pragma: no cover - Python 3.10 fallback
-    tomllib = None  # type: ignore[assignment]
-
 
 def _parse_manifest_toml(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {"models": []}
-    raw = path.read_text(encoding="utf-8")
-    if tomllib is not None:
-        return tomllib.loads(raw)
-    # Minimal fallback parser for [[models]] blocks on Python 3.10
-    models: list[dict[str, Any]] = []
-    current: dict[str, Any] | None = None
-    for line in raw.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#"):
-            continue
-        if s == "[[models]]":
-            if current is not None:
-                models.append(current)
-            current = {}
-            continue
-        if s.startswith("["):
-            if current is not None:
-                models.append(current)
-                current = None
-            continue
-        if current is not None and "=" in s:
-            k, _, v = s.partition("=")
-            k = k.strip()
-            v = v.strip()
-            if v.startswith('"') and v.endswith('"'):
-                current[k] = v[1:-1]
-            elif v in ("true", "false"):
-                current[k] = v == "true"
-            elif v.startswith("[") and v.endswith("]"):
-                current[k] = [x.strip().strip('"').strip("'") for x in v[1:-1].split(",") if x.strip()]
-            else:
-                try:
-                    current[k] = int(v) if "." not in v else float(v)
-                except ValueError:
-                    current[k] = v
-    if current is not None:
-        models.append(current)
-    return {"models": models}
+    return _load_toml(path)
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 EXTERNAL_PROVIDER_PRESETS: dict[str, dict[str, str]] = {
@@ -298,56 +267,70 @@ class BrainConfigManager:
         self.home = home
         self.config_path = config_path
         self._reload_fn = reload_fn
+        self._lock = threading.RLock()
+        self._cache_sig: tuple[int, int] | None = None
+        self._cache_data: dict[str, Any] | None = None
+
+    def _read_readonly(self) -> dict[str, Any]:
+        with self._lock:
+            sig = _stat_sig(self.config_path)
+            if sig is None:
+                self._cache_sig = None
+                self._cache_data = None
+                return {}
+            if self._cache_data is not None and self._cache_sig == sig:
+                return self._cache_data
+            data = json.loads(self.config_path.read_text(encoding="utf-8"))
+            self._cache_sig = sig
+            self._cache_data = data
+            return data
 
     def read(self) -> dict[str, Any]:
-        if not self.config_path.is_file():
-            return {}
-        return json.loads(self.config_path.read_text(encoding="utf-8"))
+        return copy.deepcopy(self._read_readonly())
 
     def write(self, data: dict[str, Any]) -> None:
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.config_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(self.config_path)
+        with self._lock:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.config_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self.config_path)
+            self._cache_sig = _stat_sig(self.config_path)
+            self._cache_data = copy.deepcopy(data)
+
+    _SECTION_DEFAULTS: dict[str, bool] = {
+        "brain": True,
+        "api": True,
+        "log": True,
+        "storage": False,
+    }
+    _TOP_LEVEL_FLAGS = (
+        "single_model_mode",
+        "always_load_when_idle",
+        "disable_thinking",
+        "concise_responses",
+    )
 
     def get_flag(self, key: str) -> bool | None:
-        cfg = self.read()
-        if key.startswith("brain."):
-            sub = key.split(".", 1)[1]
-            return bool(cfg.get("brain", {}).get(sub, True))
-        if key.startswith("api."):
-            sub = key.split(".", 1)[1]
-            return bool(cfg.get("api", {}).get(sub, True))
-        if key.startswith("log."):
-            sub = key.split(".", 1)[1]
-            return bool(cfg.get("log", {}).get(sub, True))
-        if key.startswith("storage."):
-            sub = key.split(".", 1)[1]
-            return bool(cfg.get("storage", {}).get(sub, False))
+        cfg = self._read_readonly()
+        if "." in key:
+            sec, sub = key.split(".", 1)
+            if sec in self._SECTION_DEFAULTS:
+                return bool(cfg.get(sec, {}).get(sub, self._SECTION_DEFAULTS[sec]))
         if key.startswith("model:"):
             mid = key.split(":", 1)[1].strip()
             if mid in (cfg.get("disabled_models") or []):
                 return False
             ov = (cfg.get("models") or {}).get(mid, {})
             return bool(ov.get("enabled", True))
-        if key in ("single_model_mode", "always_load_when_idle", "disable_thinking", "concise_responses"):
+        if key in self._TOP_LEVEL_FLAGS:
             return bool(cfg.get(key, False))
         return None
 
     def set_flag(self, key: str, value: bool, reload_live: bool = False) -> dict[str, Any]:
         cfg = self.read()
-        if key.startswith("brain."):
-            sub = key.split(".", 1)[1]
-            cfg.setdefault("brain", {})[sub] = bool(value)
-        elif key.startswith("api."):
-            sub = key.split(".", 1)[1]
-            cfg.setdefault("api", {})[sub] = bool(value)
-        elif key.startswith("log."):
-            sub = key.split(".", 1)[1]
-            cfg.setdefault("log", {})[sub] = bool(value)
-        elif key.startswith("storage."):
-            sub = key.split(".", 1)[1]
-            cfg.setdefault("storage", {})[sub] = bool(value)
+        if "." in key and key.split(".", 1)[0] in self._SECTION_DEFAULTS:
+            sec, sub = key.split(".", 1)
+            cfg.setdefault(sec, {})[sub] = bool(value)
         elif key.startswith("model:"):
             mid = key.split(":", 1)[1].strip()
             disabled = list(cfg.get("disabled_models") or [])
@@ -358,7 +341,7 @@ class BrainConfigManager:
             cfg["disabled_models"] = disabled
             if mid in (cfg.get("models") or {}):
                 cfg["models"][mid]["enabled"] = bool(value)
-        elif key in ("single_model_mode", "always_load_when_idle", "disable_thinking", "concise_responses"):
+        elif key in self._TOP_LEVEL_FLAGS:
             cfg[key] = bool(value)
         else:
             raise AIEcosystemError(f"Unknown config key: {key}")
@@ -385,6 +368,10 @@ class ModelRegistry:
     def __init__(self, home: Path, config_mgr: BrainConfigManager) -> None:
         self.home = home
         self.config_mgr = config_mgr
+        self._lock = threading.RLock()
+        self._cache_sig: tuple[tuple[int, int] | None, tuple[int, int] | None] | None = None
+        self._cached_all: list[ModelInfo] = []
+        self._cached_by_id: dict[str, ModelInfo] = {}
 
     def _find_aieco_bin(self) -> str:
         for candidate in (
@@ -413,12 +400,17 @@ class ModelRegistry:
             )
         return proc.stdout.strip()
 
-    def list(self, include_disabled: bool = False) -> list[ModelInfo]:
-        cfg = self.config_mgr.read()
+    def _ensure_loaded(self) -> None:
+        cfg_sig = _stat_sig(self.config_mgr.config_path)
+        cfg = self.config_mgr._read_readonly()
         manifest_rel = cfg.get("manifest_path", "models/manifest.toml")
         mpath = Path(manifest_rel) if Path(manifest_rel).is_absolute() else (self.home / manifest_rel)
-        manifest = _parse_manifest_toml(mpath)
+        man_sig = _stat_sig(mpath)
+        sig = (cfg_sig, man_sig)
+        if self._cache_sig == sig and self._cached_by_id:
+            return
 
+        manifest = _parse_manifest_toml(mpath)
         primary_id = cfg.get("primary_model") or (manifest.get("lifecycle") or {}).get("primary_model") or ""
         disabled_set = set(cfg.get("disabled_models") or [])
         enabled_only = set(cfg["enabled_models"]) if cfg.get("enabled_models") is not None else None
@@ -486,18 +478,29 @@ class ModelRegistry:
                 info.enabled = bool(ov["enabled"])
             info.is_primary = mid == primary_id
 
-        result: list[ModelInfo] = []
+        all_models: list[ModelInfo] = []
         for mid, info in by_id.items():
             if mid in disabled_set:
                 info.enabled = False
             if enabled_only is not None and mid not in enabled_only:
                 info.enabled = False
-            if include_disabled or info.enabled:
-                result.append(info)
-        return result
+            all_models.append(info)
+
+        self._cache_sig = sig
+        self._cached_all = all_models
+        self._cached_by_id = by_id
+
+    def list(self, include_disabled: bool = False) -> list[ModelInfo]:
+        with self._lock:
+            self._ensure_loaded()
+            if include_disabled:
+                return list(self._cached_all)
+            return [m for m in self._cached_all if m.enabled]
 
     def get(self, model_id: ModelName) -> ModelInfo | None:
-        return next((m for m in self.list(include_disabled=True) if m.id == model_id), None)
+        with self._lock:
+            self._ensure_loaded()
+            return self._cached_by_id.get(str(model_id))
 
     def by_capability(self, capability: CapabilityName) -> list[ModelInfo]:
         return [m for m in self.list() if capability in m.capabilities]

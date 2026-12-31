@@ -131,6 +131,18 @@ def _build_chat_payload(
     return payload
 
 
+def _decode_media_bytes(resp: dict[str, Any]) -> tuple[Path | None, bytes]:
+    out_path = Path(resp["output_path"]) if resp.get("output_path") else None
+    b64 = resp.get("b64_json") or ""
+    if b64:
+        bytes_data = base64.b64decode(b64)
+    elif out_path and out_path.is_file():
+        bytes_data = out_path.read_bytes()
+    else:
+        bytes_data = b""
+    return out_path, bytes_data
+
+
 class Brain:
     """Local AIEcosystem Brain controller using direct Unix socket IPC (zero HTTP/API)."""
 
@@ -313,6 +325,36 @@ class Brain:
 
     def use(self, model_ids: Iterable[ModelName] | None = None) -> ModelSet:
         return ModelSet(self, model_ids)
+
+    def rag(self, **kwargs: Any) -> Any:
+        """Create a Hybrid RAGIndex bound to this Brain."""
+        from .rag import RAGIndex
+
+        return RAGIndex(self, **kwargs)
+
+    def knowledge(self, **kwargs: Any) -> Any:
+        """Create a GraphRAG KnowledgeBase bound to this Brain."""
+        from .knowledge import KnowledgeBase
+
+        return KnowledgeBase(self, **kwargs)
+
+    def agent(self, **kwargs: Any) -> Any:
+        """Create an autonomous Agent bound to this Brain."""
+        from .agent import Agent
+
+        return Agent(self, **kwargs)
+
+    def graph(self, name: str = "brain_graph", **kwargs: Any) -> Any:
+        """Create an Artex-style GraphMap workflow."""
+        from .graph import GraphMap
+
+        return GraphMap(name, **kwargs)
+
+    def lab(self, **kwargs: Any) -> Any:
+        """Create an AI LargeLab central learning & LoRA training orchestrator."""
+        from .largelab import LargeLab
+
+        return LargeLab(self, **kwargs)
 
     def chat(
         self,
@@ -511,14 +553,7 @@ class Brain:
         if model:
             req["model"] = model
         resp = self.transport.request("generate_image", req)
-        out_path = Path(resp["output_path"]) if resp.get("output_path") else None
-        b64 = resp.get("b64_json") or ""
-        if b64:
-            bytes_data = base64.b64decode(b64)
-        elif out_path and out_path.is_file():
-            bytes_data = out_path.read_bytes()
-        else:
-            bytes_data = b""
+        out_path, bytes_data = _decode_media_bytes(resp)
         resolved_model = (
             resp.get("model")
             or (resp.get("model_chain") or [None])[-1]
@@ -554,14 +589,7 @@ class Brain:
         if model:
             req["model"] = model
         resp = self.transport.request("upscale", req)
-        out_path = Path(resp["output_path"]) if resp.get("output_path") else None
-        b64 = resp.get("b64_json") or ""
-        if b64:
-            bytes_data = base64.b64decode(b64)
-        elif out_path and out_path.is_file():
-            bytes_data = out_path.read_bytes()
-        else:
-            bytes_data = b""
+        out_path, bytes_data = _decode_media_bytes(resp)
         in_sz = resp.get("input_size") or [0, 0]
         out_sz = resp.get("output_size") or [0, 0]
         return UpscaleResult(

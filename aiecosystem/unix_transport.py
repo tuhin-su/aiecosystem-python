@@ -152,30 +152,41 @@ class UnixBrainTransport:
     def request(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         body = dict(payload or {})
         body["action"] = action
-        raw_line = (json.dumps(body) + "\n").encode("utf-8")
+        raw_line = (json.dumps(body, separators=(",", ":")) + "\n").encode("utf-8")
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(5.0 if self.timeout is None else self.timeout)
                 sock.connect(str(self.sock_path))
                 sock.sendall(raw_line)
                 sock.settimeout(2.0 if self.timeout is None else self.timeout)
-                buf = bytearray()
-                while True:
-                    try:
-                        chunk = sock.recv(65536)
-                    except TimeoutError:
-                        if self.timeout is None:
-                            if self.is_running():
-                                continue
-                            raise AIEcosystemError(
-                                f"aieco-brain stopped while waiting for '{action}' on {self.sock_path}"
-                            )
-                        raise
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    if b"\n" in chunk:
-                        break
+                first = sock.recv(65536)
+                if not first:
+                    line_bytes = b""
+                else:
+                    nl = first.find(b"\n")
+                    if nl != -1:
+                        line_bytes = first[:nl]
+                    else:
+                        buf = bytearray(first)
+                        while True:
+                            try:
+                                chunk = sock.recv(65536)
+                            except TimeoutError:
+                                if self.timeout is None:
+                                    if self.is_running():
+                                        continue
+                                    raise AIEcosystemError(
+                                        f"aieco-brain stopped while waiting for '{action}' on {self.sock_path}"
+                                    )
+                                raise
+                            if not chunk:
+                                break
+                            nl = chunk.find(b"\n")
+                            if nl != -1:
+                                buf.extend(chunk[:nl])
+                                break
+                            buf.extend(chunk)
+                        line_bytes = bytes(buf)
         except AIEcosystemError:
             raise
         except OSError as exc:
@@ -184,54 +195,69 @@ class UnixBrainTransport:
                 "Start 'aieco-brain' or pass Brain(auto_start=True)."
             ) from exc
 
-        line = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        line = line_bytes.decode("utf-8", errors="replace").strip()
         if not line:
             raise AIEcosystemError(f"Empty response from {self.sock_path} for action '{action}'")
-        resp = json.loads(line)
+        try:
+            resp = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise AIEcosystemError(f"Invalid JSON response from {self.sock_path} for '{action}': {exc}") from exc
         if not resp.get("ok", False):
             raise AIEcosystemError(f"Brain IPC '{action}' failed: {resp.get('error', resp)}")
         return resp
 
-    def stream_request(self, action: str, payload: dict[str, Any] | None = None) -> Iterator[dict[str, Any]]:
+    def _iter_json_lines(
+        self,
+        action: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        stream_timeout: float | None = None,
+    ) -> Iterator[dict[str, Any]]:
         body = dict(payload or {})
         body["action"] = action
-        raw_line = (json.dumps(body) + "\n").encode("utf-8")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(5.0 if self.timeout is None else self.timeout)
-            sock.connect(str(self.sock_path))
-            sock.sendall(raw_line)
-            sock.settimeout(self.timeout)
-            f = sock.makefile("r", encoding="utf-8", errors="replace")
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                msg = json.loads(line)
-                if not msg.get("ok", True):
-                    raise AIEcosystemError(f"Brain IPC stream '{action}' failed: {msg.get('error', msg)}")
-                if msg.get("event") == "done":
-                    break
-                yield msg
+        raw_line = (json.dumps(body, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(5.0 if self.timeout is None else self.timeout)
+                sock.connect(str(self.sock_path))
+                sock.sendall(raw_line)
+                sock.settimeout(stream_timeout)
+                with sock.makefile("r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            yield json.loads(line)
+                        except json.JSONDecodeError as exc:
+                            raise AIEcosystemError(
+                                f"Invalid JSON stream frame from {self.sock_path} for '{action}': {exc}"
+                            ) from exc
+        except AIEcosystemError:
+            raise
+        except OSError as exc:
+            raise AIEcosystemError(
+                f"Cannot connect to Brain Unix socket at {self.sock_path}: {exc}. "
+                "Start 'aieco-brain' or pass Brain(auto_start=True)."
+            ) from exc
+
+    def stream_request(self, action: str, payload: dict[str, Any] | None = None) -> Iterator[dict[str, Any]]:
+        for msg in self._iter_json_lines(action, payload, stream_timeout=self.timeout):
+            if not msg.get("ok", True):
+                raise AIEcosystemError(f"Brain IPC stream '{action}' failed: {msg.get('error', msg)}")
+            if msg.get("event") == "done":
+                break
+            yield msg
 
     def stream_events(self, action: str = "debug_stream") -> Iterator[DebugEvent]:
-        raw_line = (json.dumps({"action": action}) + "\n").encode("utf-8")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(None)
-            sock.connect(str(self.sock_path))
-            sock.sendall(raw_line)
-            f = sock.makefile("r", encoding="utf-8", errors="replace")
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                msg = json.loads(line)
-                ev_type = msg.get("event", "trace")
-                data = msg.get("data") or {}
-                yield DebugEvent(
-                    ts=str(data.get("ts", "")),
-                    kind=str(data.get("kind", ev_type.upper())),
-                    model=data.get("model"),
-                    detail=str(data.get("detail", "")),
-                    event_type=ev_type,
-                    raw=msg,
-                )
+        for msg in self._iter_json_lines(action, stream_timeout=None):
+            ev_type = msg.get("event", "trace")
+            data = msg.get("data") or {}
+            yield DebugEvent(
+                ts=str(data.get("ts", "")),
+                kind=str(data.get("kind", ev_type.upper())),
+                model=data.get("model"),
+                detail=str(data.get("detail", "")),
+                event_type=ev_type,
+                raw=msg,
+            )

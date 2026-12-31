@@ -560,43 +560,81 @@ def _load_toml(path: Path) -> dict[str, Any]:
     raw = path.read_text(encoding="utf-8")
     if tomllib is not None:
         return tomllib.loads(raw)
-    # Minimal Python 3.10 fallback for [[models]] / [[entries]] array-of-tables blocks.
-    data: dict[str, list[dict[str, Any]]] = {}
-    current_key: str | None = None
+    # Minimal Python 3.10 fallback for [table] and [[array_of_tables]] blocks.
+    data: dict[str, Any] = {}
+    current_array_key: str | None = None
+    current_table_key: str | None = None
     current: dict[str, Any] | None = None
+
+    def _flush() -> None:
+        nonlocal current, current_array_key, current_table_key
+        if current is not None:
+            if current_array_key is not None:
+                data.setdefault(current_array_key, []).append(current)
+            elif current_table_key is not None:
+                data[current_table_key] = current
+        current = None
+        current_array_key = None
+        current_table_key = None
+
     for line in raw.splitlines():
         s = line.strip()
         if not s or s.startswith("#"):
             continue
         if s.startswith("[[") and s.endswith("]]"):
-            if current is not None and current_key is not None:
-                data.setdefault(current_key, []).append(current)
-            current_key = s[2:-2].strip()
+            _flush()
+            current_array_key = s[2:-2].strip()
             current = {}
             continue
-        if s.startswith("["):
-            if current is not None and current_key is not None:
-                data.setdefault(current_key, []).append(current)
-            current_key = None
-            current = None
+        if s.startswith("[") and s.endswith("]"):
+            _flush()
+            current_table_key = s[1:-1].strip()
+            current = data.setdefault(current_table_key, {})
             continue
-        if current is not None and "=" in s:
+        if "=" in s:
             k, _, v = s.partition("=")
             k, v = k.strip(), v.strip()
             if v.startswith('"') and v.endswith('"'):
-                current[k] = v[1:-1]
+                parsed: Any = v[1:-1]
             elif v in ("true", "false"):
-                current[k] = v == "true"
+                parsed = v == "true"
             elif v.startswith("[") and v.endswith("]"):
-                current[k] = [x.strip().strip('"').strip("'") for x in v[1:-1].split(",") if x.strip()]
+                parsed = [x.strip().strip('"').strip("'") for x in v[1:-1].split(",") if x.strip()]
             else:
                 try:
-                    current[k] = int(v) if "." not in v else float(v)
+                    parsed = int(v) if "." not in v else float(v)
                 except ValueError:
-                    current[k] = v
-    if current is not None and current_key is not None:
-        data.setdefault(current_key, []).append(current)
+                    parsed = v
+            if current is not None:
+                current[k] = parsed
+            else:
+                data[k] = parsed
+    _flush()
     return data
+
+
+_DISCOVER_CACHE: dict[tuple[str, str], tuple[tuple[tuple[int, int] | None, ...], LiveCatalog]] = {}
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+_ARCH_LORA_DIRS = (
+    "models/utils/image_gen/loras",
+    "models/utils/flux/loras",
+    "models/utils/sdxl/loras",
+    "models/utils/sd3/loras",
+    "models/utils/sd15/loras",
+    "models/utils/llama/loras",
+    "models/utils/onnx/loras",
+    "models/utils/upscale/loras",
+    "models/utils/loras",
+)
 
 
 def discover_catalog(
@@ -608,6 +646,19 @@ def discover_catalog(
     cfg_file = Path(config_path) if config_path is not None else (root / "config/config.json")
     if not cfg_file.is_absolute():
         cfg_file = root / cfg_file
+
+    cache_key = (str(root), str(cfg_file))
+    manifest_path = root / "models/manifest.toml"
+    minmap_path = root / "models/hf_minmap.toml"
+    base_sig = (
+        _stat_sig(cfg_file),
+        _stat_sig(manifest_path),
+        _stat_sig(minmap_path),
+        *(_stat_sig(root / d) for d in _ARCH_LORA_DIRS),
+    )
+    cached = _DISCOVER_CACHE.get(cache_key)
+    if cached is not None and cached[0] == base_sig:
+        return cached[1]
 
     dyn_models: list[str] = []
     dyn_caps: list[str] = []
@@ -763,7 +814,7 @@ def discover_catalog(
             if shared_flag or len(matched_models) > 1:
                 shared_loras_list.append(stem)
 
-    return LiveCatalog(
+    catalog = LiveCatalog(
         models=_merge_enum_and_dynamic(Models, dyn_models),
         loras=_merge_enum_and_dynamic(LoRAs, dyn_loras),
         minmap=_merge_enum_and_dynamic(Minmap, dyn_minmap),
@@ -777,6 +828,8 @@ def discover_catalog(
         installed_loras_all=installed_all,
         shared_loras=shared_loras_list,
     )
+    _DISCOVER_CACHE[cache_key] = (base_sig, catalog)
+    return catalog
 
 
 def build_live_catalog_from_brain(

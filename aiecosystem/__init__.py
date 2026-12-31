@@ -4,6 +4,17 @@ from __future__ import annotations
 
 from typing import Any
 
+from .agent import (
+    Agent,
+    AgentMemory,
+    AgentResult,
+    AgentStep,
+    AgentTeam,
+    Tool,
+    ToolRegistry,
+    tool,
+)
+from .app import AIEcosystem, Ecosystem
 from .brain import Brain
 from .catalog import (
     Capabilities,
@@ -30,6 +41,36 @@ from .catalog import (
     discover_catalog,
 )
 from .components import BrainConfigManager, LogManager, ModelRegistry, SoulManager, scan_model_path
+from .container_mcp import (
+    ContainerConfig,
+    ContainerExecResult,
+    ContainerMCPServer,
+    ContainerRuntime,
+    MCPClient,
+    MCPServerConfig,
+    MCPToolInfo,
+)
+from .graph import (
+    END,
+    START,
+    ArtexGraph,
+    CompiledGraph,
+    GraphMap,
+    GraphRunResult,
+    GraphTraceStep,
+    StateGraph,
+)
+from .knowledge import Entity, KnowledgeBase, KnowledgeGraph, Relation
+from .largelab import (
+    CentralLearningHub,
+    EvalCase,
+    EvalReport,
+    ExperienceRecord,
+    LargeLab,
+    LoraTrainingConfig,
+    SkillMetrics,
+    TrainingRun,
+)
 from .models import (
     ChatModel,
     EmbeddingModel,
@@ -40,6 +81,8 @@ from .models import (
     OnnxModel,
     UpscaleModel,
 )
+from .rag import BM25Index, Document, RAGAnswer, RAGIndex, SearchHit, chunk_text
+from .skills import Skill, SkillRegistry, skill
 from .types import (
     AIEcosystemError,
     ChatResult,
@@ -58,21 +101,48 @@ from .types import (
 from .unix_transport import UnixBrainTransport
 
 __all__ = [
+    "AIEcosystem",
     "AIEcosystemError",
+    "Agent",
+    "AgentMemory",
+    "AgentResult",
+    "AgentStep",
+    "AgentTeam",
+    "ArtexGraph",
+    "BM25Index",
     "Brain",
     "BrainConfigManager",
     "Capabilities",
     "CapabilityName",
     "CatalogNamespace",
+    "CentralLearningHub",
     "ChatModel",
     "ChatResult",
+    "CompiledGraph",
+    "ContainerConfig",
+    "ContainerExecResult",
+    "ContainerMCPServer",
+    "ContainerRuntime",
     "DebugEvent",
+    "Document",
+    "END",
+    "Ecosystem",
     "EmbeddingModel",
     "EmbeddingResult",
+    "Entity",
+    "EvalCase",
+    "EvalReport",
+    "ExperienceRecord",
     "FeaturesResult",
+    "GraphMap",
+    "GraphRunResult",
+    "GraphTraceStep",
     "ImageGenModel",
     "ImageInput",
     "ImageResult",
+    "KnowledgeBase",
+    "KnowledgeGraph",
+    "LargeLab",
     "LiveCatalog",
     "LogLevelName",
     "LogLevels",
@@ -81,6 +151,10 @@ __all__ = [
     "LoraName",
     "LoRAs",
     "LoraSpec",
+    "LoraTrainingConfig",
+    "MCPClient",
+    "MCPServerConfig",
+    "MCPToolInfo",
     "Minmap",
     "MinmapName",
     "ModelHandle",
@@ -93,19 +167,34 @@ __all__ = [
     "OnnxModel",
     "ProviderName",
     "Providers",
+    "RAGAnswer",
+    "RAGIndex",
+    "Relation",
+    "START",
     "SchedulerName",
     "Schedulers",
+    "SearchHit",
     "SegmentResult",
+    "Skill",
+    "SkillMetrics",
+    "SkillRegistry",
     "SoulKindName",
     "SoulKinds",
     "SoulManager",
     "SoulMemoryEntry",
     "SoulSnapshot",
+    "StateGraph",
     "TaskTypeName",
     "TaskTypes",
+    "Tool",
+    "ToolRegistry",
+    "TrainingRun",
     "UnixBrainTransport",
     "UpscaleModel",
     "UpscaleResult",
+    "chunk_text",
     "discover_catalog",
     "scan_model_path",
+    "skill",
+    "tool",
 ]

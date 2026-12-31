@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import math
 from dataclasses import dataclass, field
+from operator import mul
 from pathlib import Path
 from typing import Any
 
@@ -193,10 +194,21 @@ class LogSnapshot:
 
 
 def _cosine_vectors(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
-    na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
-    return dot / (na * nb) if na > 0.0 and nb > 0.0 else 0.0
+    na2 = sum(map(mul, a, a))
+    if na2 <= 0.0:
+        return 0.0
+    nb2 = sum(map(mul, b, b))
+    if nb2 <= 0.0:
+        return 0.0
+    return sum(map(mul, a, b)) / math.sqrt(na2 * nb2)
+
+
+def _normalize_vector(v: list[float]) -> list[float]:
+    n2 = sum(map(mul, v, v))
+    if n2 <= 0.0:
+        return [0.0] * len(v)
+    inv = 1.0 / math.sqrt(n2)
+    return [x * inv for x in v]
 
 
 @dataclass
@@ -210,10 +222,17 @@ class EmbeddingResult:
         return _cosine_vectors(self.vectors[i], self.vectors[j])
 
     def cosine_matrix(self) -> list[list[float]]:
-        return [
-            [_cosine_vectors(a, b) for b in self.vectors]
-            for a in self.vectors
-        ]
+        normed = [_normalize_vector(v) for v in self.vectors]
+        n = len(normed)
+        mat: list[list[float]] = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            vi = normed[i]
+            mat[i][i] = 1.0 if any(vi) else 0.0
+            for j in range(i + 1, n):
+                sim = sum(map(mul, vi, normed[j]))
+                mat[i][j] = sim
+                mat[j][i] = sim
+        return mat
 
 
 def _resolve_result_bytes(bytes_data: bytes, output_path: Path | None, label: str) -> bytes:
@@ -297,51 +316,39 @@ class SegmentResult(dict):
     def embedding(self) -> list[float]:
         return list(self.get("embedding") or [])
 
-    def save_mask(self, dest: str | Path) -> Path:
-        raw = self.mask_bytes
+    def _save_png_field(self, field_name: str, raw: bytes, dest: str | Path) -> Path:
         if not raw:
-            raise AIEcosystemError("SegmentResult contains no mask_png_base64")
+            raise AIEcosystemError(f"SegmentResult contains no {field_name}")
         target = Path(dest)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(raw)
         return target
 
-    def save_instance_mask(self, dest: str | Path) -> Path:
-        raw = self.instance_mask_bytes
+    def _wrap_image_field(self, field_name: str, raw: bytes) -> ImageResult:
         if not raw:
-            raise AIEcosystemError("SegmentResult contains no instance_mask_png_base64")
-        target = Path(dest)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(raw)
-        return target
+            raise AIEcosystemError(f"SegmentResult contains no {field_name}")
+        return ImageResult(
+            model=str(self.get("model") or "cpsam_segmentation"),
+            output_path=None,
+            bytes_data=raw,
+            width=int(self.get("mask_width") or 0),
+            height=int(self.get("mask_height") or 0),
+            raw=dict(self),
+        )
+
+    def save_mask(self, dest: str | Path) -> Path:
+        return self._save_png_field("mask_png_base64", self.mask_bytes, dest)
+
+    def save_instance_mask(self, dest: str | Path) -> Path:
+        return self._save_png_field("instance_mask_png_base64", self.instance_mask_bytes, dest)
 
     def mask_image(self) -> ImageResult:
         """Wraps the binary segmentation mask PNG in RAM as an ImageResult for inpainting/upscaling."""
-        raw = self.mask_bytes
-        if not raw:
-            raise AIEcosystemError("SegmentResult contains no mask_png_base64")
-        return ImageResult(
-            model=str(self.get("model") or "cpsam_segmentation"),
-            output_path=None,
-            bytes_data=raw,
-            width=int(self.get("mask_width") or 0),
-            height=int(self.get("mask_height") or 0),
-            raw=dict(self),
-        )
+        return self._wrap_image_field("mask_png_base64", self.mask_bytes)
 
     def instance_image(self) -> ImageResult:
         """Wraps the colorized RGB instance mask PNG in RAM as an ImageResult."""
-        raw = self.instance_mask_bytes
-        if not raw:
-            raise AIEcosystemError("SegmentResult contains no instance_mask_png_base64")
-        return ImageResult(
-            model=str(self.get("model") or "cpsam_segmentation"),
-            output_path=None,
-            bytes_data=raw,
-            width=int(self.get("mask_width") or 0),
-            height=int(self.get("mask_height") or 0),
-            raw=dict(self),
-        )
+        return self._wrap_image_field("instance_mask_png_base64", self.instance_mask_bytes)
 
 
 class FeaturesResult(dict):

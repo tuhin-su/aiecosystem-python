@@ -1,0 +1,495 @@
+"""Autonomous Agent framework: @tool schemas, memory, skills, RAG/KG grounding, and multi-agent teams."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import time
+import types
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Union, get_args, get_origin, get_type_hints
+
+from .knowledge import KnowledgeBase, KnowledgeGraph
+from .rag import RAGIndex
+from .skills import SkillRegistry
+from .types import AIEcosystemError, ChatResult, ImageInput
+
+
+def _python_type_to_json_schema(ann: Any) -> dict[str, Any]:
+    if ann is inspect.Parameter.empty or ann is Any:
+        return {"type": "string"}
+    origin = get_origin(ann)
+    if origin is Union or origin is getattr(types, "UnionType", None):
+        args = [a for a in get_args(ann) if a is not type(None)]
+        if len(args) == 1:
+            return _python_type_to_json_schema(args[0])
+        return {"anyOf": [_python_type_to_json_schema(a) for a in args]}
+    if origin in (list, tuple, set, frozenset):
+        args = get_args(ann)
+        item_schema = _python_type_to_json_schema(args[0]) if args else {"type": "string"}
+        return {"type": "array", "items": item_schema}
+    if origin is dict:
+        return {"type": "object"}
+    if ann is str or ann is Path:
+        return {"type": "string"}
+    if ann is int:
+        return {"type": "integer"}
+    if ann is float:
+        return {"type": "number"}
+    if ann is bool:
+        return {"type": "boolean"}
+    if ann is list:
+        return {"type": "array"}
+    if ann is dict:
+        return {"type": "object"}
+    return {"type": "string"}
+
+
+@dataclass
+class Tool:
+    """Callable tool with OpenAI-compatible JSON Schema."""
+
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    fn: Callable[..., Any]
+
+    def to_openai_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
+
+    def invoke(self, arguments: dict[str, Any] | str) -> str:
+        if isinstance(arguments, str):
+            try:
+                kwargs = json.loads(arguments) if arguments.strip() else {}
+            except Exception as exc:
+                return json.dumps({"error": f"Invalid JSON arguments: {exc}"})
+        else:
+            kwargs = dict(arguments)
+        try:
+            res = self.fn(**kwargs)
+            if isinstance(res, str):
+                return res
+            return json.dumps(res, default=str)
+        except Exception as exc:
+            return json.dumps({"error": str(exc)})
+
+
+def tool(
+    name: str | None = None,
+    *,
+    description: str | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorator turning a Python function into an Agent Tool with inferred JSON schema."""
+
+    def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        sig = inspect.signature(fn)
+        try:
+            hints = get_type_hints(fn)
+        except Exception:
+            hints = {}
+        props: dict[str, Any] = {}
+        required: list[str] = []
+        for pname, param in sig.parameters.items():
+            if pname in ("self", "cls"):
+                continue
+            ann = hints.get(pname, param.annotation)
+            props[pname] = _python_type_to_json_schema(ann)
+            if param.default is inspect.Parameter.empty:
+                required.append(pname)
+        doc = inspect.getdoc(fn) or ""
+        t_name = (name or fn.__name__).strip()
+        t_desc = (description or (doc.splitlines()[0] if doc else t_name)).strip()
+        schema = {
+            "type": "object",
+            "properties": props,
+            "required": required,
+        }
+        fn._aieco_tool = Tool(  # type: ignore[attr-defined]
+            name=t_name,
+            description=t_desc,
+            parameters=schema,
+            fn=fn,
+        )
+        return fn
+
+    return _decorator
+
+
+class ToolRegistry:
+    """Fast lookup and parallel execution registry for Agent tools."""
+
+    def __init__(self, tools: list[Tool | Callable[..., Any]] | None = None) -> None:
+        self._tools: dict[str, Tool] = {}
+        if tools:
+            for t in tools:
+                self.register(t)
+
+    def __len__(self) -> int:
+        return len(self._tools)
+
+    def register(self, item: Tool | Callable[..., Any]) -> Tool:
+        if isinstance(item, Tool):
+            t = item
+        elif hasattr(item, "_aieco_tool"):
+            t = item._aieco_tool  # type: ignore[attr-defined]
+        elif callable(item):
+            decorated = tool()(item)
+            t = decorated._aieco_tool  # type: ignore[attr-defined]
+        else:
+            raise AIEcosystemError(f"Cannot register tool from {type(item)!r}")
+        self._tools[t.name] = t
+        return t
+
+    def get(self, name: str) -> Tool | None:
+        return self._tools.get(name)
+
+    def list(self) -> list[Tool]:
+        return list(self._tools.values())
+
+    def schemas(self) -> list[dict[str, Any]]:
+        return [t.to_openai_schema() for t in self._tools.values()]
+
+    def execute_one(self, name: str, arguments: dict[str, Any] | str) -> str:
+        t = self._tools.get(name)
+        if t is None:
+            return json.dumps({"error": f"Unknown tool '{name}'"})
+        return t.invoke(arguments)
+
+    def execute_batch(
+        self,
+        calls: list[dict[str, Any]],
+        *,
+        parallel: bool = True,
+        max_workers: int = 4,
+    ) -> list[dict[str, Any]]:
+        """Execute a list of OpenAI-format tool_calls and return tool response messages."""
+        if not calls:
+            return []
+
+        def _run_call(tc: dict[str, Any]) -> dict[str, Any]:
+            fn_obj = tc.get("function") or {}
+            tname = str(fn_obj.get("name") or "")
+            args = fn_obj.get("arguments") or "{}"
+            out = self.execute_one(tname, args)
+            return {
+                "role": "tool",
+                "tool_call_id": tc.get("id") or tname,
+                "name": tname,
+                "content": out,
+            }
+
+        if not parallel or len(calls) <= 1:
+            return [_run_call(tc) for tc in calls]
+        workers = max(1, min(max_workers, len(calls)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(_run_call, calls))
+
+
+class AgentMemory:
+    """Sliding-window working memory with optional Brain Soul & RAG/KG backing."""
+
+    def __init__(self, max_messages: int = 40) -> None:
+        self.max_messages = max_messages
+        self.history: list[dict[str, Any]] = []
+
+    def add(self, role: str, content: Any) -> None:
+        self.history.append({"role": role, "content": content})
+        if self.max_messages > 0 and len(self.history) > self.max_messages:
+            self.history = self.history[-self.max_messages :]
+
+    def clear(self) -> None:
+        self.history.clear()
+
+
+@dataclass
+class AgentStep:
+    step: int
+    thought_or_text: str
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    tool_outputs: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class AgentResult:
+    text: str
+    steps: list[AgentStep] = field(default_factory=list)
+    tool_calls_made: int = 0
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    final_chat: ChatResult | None = None
+
+
+class Agent:
+    """Autonomous multimodal Brain agent with tools, skills, RAG, KnowledgeGraph, and memory."""
+
+    def __init__(
+        self,
+        brain: Any,
+        *,
+        name: str = "agent",
+        model: str | None = None,
+        system: str = "You are a capable local AI agent.",
+        tools: list[Tool | Callable[..., Any]] | None = None,
+        skills: SkillRegistry | None = None,
+        rag: RAGIndex | None = None,
+        knowledge: KnowledgeGraph | KnowledgeBase | None = None,
+        memory: AgentMemory | None = None,
+        max_steps: int = 8,
+        parallel_tool_calls: bool = True,
+        enable_multimodal_tools: bool = False,
+        container: Any = None,
+        mcp_clients: list[Any] | None = None,
+        lab: Any = None,
+        **default_chat_params: Any,
+    ) -> None:
+        self.brain = brain
+        self.name = name
+        self.model = model
+        self.system = system
+        self.tools = ToolRegistry(tools)
+        self.skills = skills
+        self.rag = rag
+        self.knowledge = knowledge
+        self.memory = memory or AgentMemory()
+        self.max_steps = max_steps
+        self.parallel_tool_calls = parallel_tool_calls
+        self.container = container
+        self.mcp_clients = list(mcp_clients or [])
+        self.lab = lab
+        self.default_chat_params = dict(default_chat_params)
+        self._bind_builtin_tools(enable_multimodal_tools)
+
+    def _bind_builtin_tools(self, enable_multimodal_tools: bool) -> None:
+        if self.rag is not None and self.tools.get("rag_search") is None:
+            rag_ref = self.rag
+
+            @tool(name="rag_search", description="Search the local RAG knowledge index for relevant passages.")
+            def rag_search(query: str, top_k: int = 5) -> list[dict[str, Any]]:
+                hits = rag_ref.search(query, top_k=top_k)
+                return [{"id": h.id, "score": round(h.score, 4), "text": h.text, "metadata": h.metadata} for h in hits]
+
+            self.tools.register(rag_search)
+
+        if self.knowledge is not None:
+            kg = self.knowledge.graph if isinstance(self.knowledge, KnowledgeBase) else self.knowledge
+            if self.tools.get("knowledge_lookup") is None:
+
+                @tool(name="knowledge_lookup", description="Query the Knowledge Graph for entities and multi-hop relationships.")
+                def knowledge_lookup(query: str, hops: int = 2) -> dict[str, Any]:
+                    seeds = [e.id for e in kg.search_entities(query, top_k=5)]
+                    ents, rels = kg.bfs_subgraph(seeds, max_hops=hops)
+                    return {
+                        "entities": [{"id": e.id, "kind": e.kind, "observations": e.observations} for e in ents],
+                        "relations": [{"source": r.source, "predicate": r.predicate, "target": r.target} for r in rels],
+                    }
+
+                self.tools.register(knowledge_lookup)
+
+            if self.tools.get("knowledge_remember") is None:
+
+                @tool(name="knowledge_remember", description="Store a (source, predicate, target) fact into the Knowledge Graph.")
+                def knowledge_remember(source: str, predicate: str, target: str) -> dict[str, str]:
+                    kg.add_relation(source, predicate, target)
+                    return {"status": "saved", "triple": f"{source} -[{predicate}]-> {target}"}
+
+                self.tools.register(knowledge_remember)
+
+        if self.skills is not None and self.tools.get("activate_skill") is None:
+            reg = self.skills
+
+            @tool(name="activate_skill", description="Load full instructions for a named skill from the SkillRegistry.")
+            def activate_skill(name: str) -> str:
+                sk = reg.get(name)
+                if sk is None:
+                    return f"Skill '{name}' not found."
+                return sk.to_prompt_block()
+
+            self.tools.register(activate_skill)
+
+        if enable_multimodal_tools and self.brain is not None:
+            brain_ref = self.brain
+
+            @tool(name="brain_ocr", description="Extract text from an image file path using local OCR.")
+            def brain_ocr(image_path: str) -> str:
+                return brain_ref.ocr(image_path).text
+
+            @tool(name="brain_generate_image", description="Generate an image from a prompt and save it to output_path.")
+            def brain_generate_image(prompt: str, output_path: str, width: int = 512, height: int = 512) -> str:
+                img = brain_ref.generate_image(prompt, width=width, height=height)
+                saved = img.save(output_path)
+                return str(saved)
+
+            self.tools.register(brain_ocr)
+            self.tools.register(brain_generate_image)
+
+        if self.container is not None and hasattr(self.container, "to_tools"):
+            for t in self.container.to_tools():
+                if self.tools.get(t.name) is None:
+                    self.tools.register(t)
+
+        for mcp in self.mcp_clients:
+            if hasattr(mcp, "to_tools"):
+                for t in mcp.to_tools():
+                    if self.tools.get(t.name) is None:
+                        self.tools.register(t)
+
+    def _build_system_prompt(self, user_prompt: str) -> str:
+        parts = [self.system]
+        if self.skills is not None and len(self.skills) > 0:
+            parts.append(self.skills.system_summary())
+        if self.rag is not None and len(self.rag) > 0:
+            hits = self.rag.search(user_prompt, top_k=3)
+            if hits:
+                ctx = "\n".join(f"[{i}] {h.text}" for i, h in enumerate(hits, start=1))
+                parts.append(f"Relevant RAG Context:\n{ctx}")
+        if self.knowledge is not None:
+            kg = self.knowledge.graph if isinstance(self.knowledge, KnowledgeBase) else self.knowledge
+            seeds = [e.id for e in kg.search_entities(user_prompt, top_k=3)]
+            if seeds:
+                _, rels = kg.bfs_subgraph(seeds, max_hops=1, max_nodes=15)
+                if rels:
+                    facts = "\n".join(f"- ({r.source}) -[{r.predicate}]-> ({r.target})" for r in rels)
+                    parts.append(f"Relevant Knowledge Graph Facts:\n{facts}")
+        return "\n\n".join(p for p in parts if p)
+
+    def run(
+        self,
+        prompt: str,
+        *,
+        images: list[ImageInput] | None = None,
+        max_steps: int | None = None,
+        on_step: Callable[[AgentStep], None] | None = None,
+        **chat_params: Any,
+    ) -> AgentResult:
+        t0 = time.perf_counter()
+        sys_prompt = self._build_system_prompt(prompt)
+        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+        if self.memory.history:
+            messages.extend(self.memory.history)
+        messages.append({"role": "user", "content": prompt})
+
+        tool_schemas = self.tools.schemas() if len(self.tools) > 0 else None
+        limit = max_steps if max_steps is not None else self.max_steps
+        steps: list[AgentStep] = []
+        total_calls = 0
+        final_chat: ChatResult | None = None
+        merged_params = {**self.default_chat_params, **chat_params}
+
+        for step_idx in range(1, limit + 1):
+            call_kwargs: dict[str, Any] = dict(merged_params)
+            if tool_schemas:
+                call_kwargs["tools"] = tool_schemas
+            if step_idx == 1 and images:
+                call_kwargs["images"] = images
+            res = self.brain.chat(messages, model=self.model, **call_kwargs)
+            final_chat = res
+
+            if not res.tool_calls:
+                step = AgentStep(step=step_idx, thought_or_text=res.text)
+                steps.append(step)
+                if on_step:
+                    on_step(step)
+                self.memory.add("user", prompt)
+                self.memory.add("assistant", res.text)
+                out = AgentResult(
+                    text=res.text,
+                    steps=steps,
+                    tool_calls_made=total_calls,
+                    messages=messages,
+                    final_chat=final_chat,
+                )
+                if self.lab is not None and hasattr(self.lab, "record_agent_result"):
+                    self.lab.record_agent_result(
+                        self,
+                        prompt,
+                        out,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                return out
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": res.text or "",
+                    "tool_calls": res.tool_calls,
+                }
+            )
+            tool_msgs = self.tools.execute_batch(
+                res.tool_calls,
+                parallel=self.parallel_tool_calls,
+            )
+            total_calls += len(res.tool_calls)
+            messages.extend(tool_msgs)
+            step = AgentStep(
+                step=step_idx,
+                thought_or_text=res.text,
+                tool_calls=list(res.tool_calls),
+                tool_outputs=tool_msgs,
+            )
+            steps.append(step)
+            if on_step:
+                on_step(step)
+
+        last_text = final_chat.text if final_chat else ""
+        return AgentResult(
+            text=last_text,
+            steps=steps,
+            tool_calls_made=total_calls,
+            messages=messages,
+            final_chat=final_chat,
+        )
+
+    def plan(self, goal: str) -> list[str]:
+        """Generate a concise ordered step-by-step plan for a goal."""
+        res = self.brain.chat(
+            f'Create a concise ordered JSON plan for this goal: "{goal}". '
+            'Return ONLY JSON: {"steps": ["step 1", "step 2", ...]}.',
+            model=self.model,
+            response_format={"type": "json_object"},
+            temperature=0.0,
+        )
+        try:
+            data = json.loads(res.text)
+            return [str(s) for s in (data.get("steps") or [])]
+        except Exception:
+            return [line.strip("- 0123456789.") for line in res.text.splitlines() if line.strip()]
+
+
+class AgentTeam:
+    """Multi-agent coordinator allowing a supervisor Agent to delegate to specialist Agents."""
+
+    def __init__(self, supervisor: Agent, specialists: dict[str, Agent] | None = None) -> None:
+        self.supervisor = supervisor
+        self.specialists: dict[str, Agent] = dict(specialists or {})
+        self._bind_delegation()
+
+    def add_specialist(self, name: str, agent: Agent) -> None:
+        self.specialists[name] = agent
+
+    def _bind_delegation(self) -> None:
+        team_ref = self
+
+        @tool(
+            name="delegate_to_agent",
+            description="Delegate a subtask to a named specialist agent and get its response.",
+        )
+        def delegate_to_agent(agent_name: str, task: str) -> str:
+            target = team_ref.specialists.get(agent_name)
+            if target is None:
+                return f"Unknown specialist '{agent_name}'. Available: {list(team_ref.specialists)}"
+            return target.run(task).text
+
+        self.supervisor.tools.register(delegate_to_agent)
+
+    def run(self, task: str, **kwargs: Any) -> AgentResult:
+        roster = ", ".join(self.specialists.keys()) or "(none)"
+        augmented = f"{task}\n\n[Available specialist agents for delegation: {roster}]"
+        return self.supervisor.run(augmented, **kwargs)

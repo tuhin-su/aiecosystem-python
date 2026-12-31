@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -64,6 +65,8 @@ def _resolve_default_model_id(
 class ModelHandle:
     """Universal handle for ANY built-in, --register'ed, or .xz-imported model."""
 
+    _default_capability: str | None = None
+
     def __init__(
         self,
         backend: Any = None,
@@ -74,7 +77,12 @@ class ModelHandle:
         **default_params: Any,
     ) -> None:
         self._backend = _resolve_backend(backend, sockfile=sockfile, sock_path=sock_path)
-        self.model_id = (model_id or "").strip()
+        if self._default_capability is not None:
+            self.model_id = _resolve_default_model_id(
+                self._backend, model_id, self._default_capability
+            )
+        else:
+            self.model_id = (model_id or "").strip()
         self.defaults: dict[str, Any] = dict(default_params)
 
     def with_params(self, **params: Any) -> ModelHandle:
@@ -146,18 +154,7 @@ class ModelHandle:
 class ChatModel(ModelHandle):
     """Chat / reasoning / vision model handle with pin-point sampling and Brain scoping controls."""
 
-    def __init__(
-        self,
-        backend: Any = None,
-        model_id: ModelName | None = None,
-        *,
-        sockfile: str | Path | None = None,
-        sock_path: str | Path | None = None,
-        **default_params: Any,
-    ) -> None:
-        resolved_backend = _resolve_backend(backend, sockfile=sockfile, sock_path=sock_path)
-        resolved = _resolve_default_model_id(resolved_backend, model_id, "chat")
-        super().__init__(resolved_backend, resolved, **default_params)
+    _default_capability = "chat"
 
     def ask(self, prompt: str, **params: Any) -> ChatResult:
         merged = {**self.defaults, **params}
@@ -183,18 +180,7 @@ class ChatModel(ModelHandle):
 
 
 class OcrModel(ModelHandle):
-    def __init__(
-        self,
-        backend: Any = None,
-        model_id: ModelName | None = None,
-        *,
-        sockfile: str | Path | None = None,
-        sock_path: str | Path | None = None,
-        **default_params: Any,
-    ) -> None:
-        resolved_backend = _resolve_backend(backend, sockfile=sockfile, sock_path=sock_path)
-        resolved = _resolve_default_model_id(resolved_backend, model_id, "ocr")
-        super().__init__(resolved_backend, resolved, **default_params)
+    _default_capability = "ocr"
 
     def read(
         self,
@@ -207,18 +193,7 @@ class OcrModel(ModelHandle):
 
 
 class EmbeddingModel(ModelHandle):
-    def __init__(
-        self,
-        backend: Any = None,
-        model_id: ModelName | None = None,
-        *,
-        sockfile: str | Path | None = None,
-        sock_path: str | Path | None = None,
-        **default_params: Any,
-    ) -> None:
-        resolved_backend = _resolve_backend(backend, sockfile=sockfile, sock_path=sock_path)
-        resolved = _resolve_default_model_id(resolved_backend, model_id, "embeddings")
-        super().__init__(resolved_backend, resolved, **default_params)
+    _default_capability = "embeddings"
 
     def embed(self, inputs: str | list[str], **params: Any) -> EmbeddingResult:
         merged = {**self.defaults, **params}
@@ -232,18 +207,7 @@ class EmbeddingModel(ModelHandle):
 
 
 class ImageGenModel(ModelHandle):
-    def __init__(
-        self,
-        backend: Any = None,
-        model_id: ModelName | None = None,
-        *,
-        sockfile: str | Path | None = None,
-        sock_path: str | Path | None = None,
-        **default_params: Any,
-    ) -> None:
-        resolved_backend = _resolve_backend(backend, sockfile=sockfile, sock_path=sock_path)
-        resolved = _resolve_default_model_id(resolved_backend, model_id, "image_generation")
-        super().__init__(resolved_backend, resolved, **default_params)
+    _default_capability = "image_generation"
 
     def loras(self, *, compatible_only: bool = True) -> list[dict[str, Any]]:
         """List optional LoRA adapters usable with this image model (including shared LoRAs)."""
@@ -486,18 +450,7 @@ class ImageGenModel(ModelHandle):
 
 
 class UpscaleModel(ModelHandle):
-    def __init__(
-        self,
-        backend: Any = None,
-        model_id: ModelName | None = None,
-        *,
-        sockfile: str | Path | None = None,
-        sock_path: str | Path | None = None,
-        **default_params: Any,
-    ) -> None:
-        resolved_backend = _resolve_backend(backend, sockfile=sockfile, sock_path=sock_path)
-        resolved = _resolve_default_model_id(resolved_backend, model_id, "upscale")
-        super().__init__(resolved_backend, resolved, **default_params)
+    _default_capability = "upscale"
 
     def upscale(self, image: ImageInput, **params: Any) -> UpscaleResult:
         merged = {**self.defaults, **params}
@@ -570,14 +523,29 @@ class ModelSet:
                 matched.append(handle)
         return matched
 
-    def ask_all(self, prompt: str, **params: Any) -> dict[str, ChatResult]:
-        """Run the same prompt independently across all chat-capable models in this set."""
-        results: dict[str, ChatResult] = {}
+    def ask_all(
+        self,
+        prompt: str,
+        *,
+        parallel: bool = False,
+        max_workers: int = 4,
+        **params: Any,
+    ) -> dict[str, ChatResult]:
+        """Run the same prompt across all chat-capable models in this set (optionally in parallel)."""
+        targets: list[str] = []
         for mid in self.model_ids:
             info = self._backend.models.get(mid)
             if info and "chat" not in info.capabilities and "ocr" not in info.capabilities:
                 continue
-            results[mid] = self._backend.chat(prompt, model=mid, **params)
+            targets.append(mid)
+        if not parallel or len(targets) <= 1:
+            return {mid: self._backend.chat(prompt, model=mid, **params) for mid in targets}
+        results: dict[str, ChatResult] = {}
+        workers = max(1, min(int(max_workers), len(targets)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {mid: pool.submit(self._backend.chat, prompt, model=mid, **params) for mid in targets}
+            for mid, fut in futs.items():
+                results[mid] = fut.result()
         return results
 
     def chat_coupled(

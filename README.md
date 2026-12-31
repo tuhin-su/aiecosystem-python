@@ -12,6 +12,7 @@ Pure-stdlib Python SDK for **[AIEcosystem](https://github.com/tuhin-su/AIEcosyst
 - **Direct Unix IPC (`AF_UNIX`)** — connects to `data/brain.sock` or any custom socket path via `sockfile=...`.
 - **Unified Multimodal Interface** — chat, streaming, vision, OCR, embeddings, FLUX image generation (with on-demand LoRAs), 4x/8K upscaling, ONNX segmentation, and DINOv2 visual features.
 - **Typed Model Handles & Composition** — `ChatModel`, `OcrModel`, `EmbeddingModel`, `ImageGenModel`, `UpscaleModel`, `OnnxModel`, and `ModelSet` pipelines passing RAM buffers directly between models.
+- **Agentic Framework (`AIEcosystem` Facade)** — Hybrid `RAGIndex` (dense + BM25 + RRF), `KnowledgeGraph` / `KnowledgeBase` (GraphRAG), `SkillRegistry` (`SKILL.md` + `@skill`), `Agent` & `AgentTeam` (`@tool`), Artex-style `GraphMap` workflows, `LargeLab` Central Learning & LoRA training, and `ContainerRuntime` + `MCPClient` (stdio/HTTP JSON-RPC 2.0).
 - **Full Brain Control** — `BrainConfigManager`, `ModelRegistry` (`.xz` export/import, Hugging Face `pull()`, external providers), `SoulManager`, `LogManager`, and `LiveCatalog` autocomplete.
 - **PEP 561 Typed** — ships `py.typed` with full type hints and `StrEnum` / `Literal` IDE suggestions.
 
@@ -29,6 +30,21 @@ Or clone and install in editable mode for development:
 git clone https://github.com/tuhin-su/aiecosystem-python.git
 cd aiecosystem-python
 pip install -e .
+```
+
+### Global System Install (`/opt/aiecosystem-python`)
+
+To install only the necessary runtime package files into `/opt/aiecosystem-python` (excluding `docs/` and `tests/`) and register `aiecosystem` globally for system Python:
+
+```bash
+sudo ./install.sh
+```
+
+Custom prefix, interpreter, or uninstall:
+
+```bash
+sudo ./install.sh --prefix /opt/aiecosystem-python --python /usr/bin/python3
+sudo ./install.sh --uninstall
 ```
 
 ## Quick Start
@@ -69,9 +85,11 @@ up = UpscaleModel(brain).upscale(img)
 up.save("output_upscaled.png")
 ```
 
-## Documentation
+## Documentation & Examples
 
-See the full reference in [docs/PYTHON_SDK.md](docs/PYTHON_SDK.md).
+- Core Brain & Model Handles: [docs/PYTHON_SDK.md](docs/PYTHON_SDK.md)
+- Full Framework Guide (`AIEcosystem`, RAG, KnowledgeGraph, Skills, Agents, `GraphMap`, `LargeLab`, `ContainerRuntime` & `MCPClient`): [docs/FRAMEWORK_GUIDE.md](docs/FRAMEWORK_GUIDE.md)
+- Runnable Examples: [examples/](examples/) (`01_brain_and_models.py` through `06_container_and_mcp.py`)
 
 ## Testing
 
