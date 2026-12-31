@@ -17,8 +17,8 @@ from .agent import Agent, AgentResult
 from .graph import GraphMap
 from .knowledge import KnowledgeBase, KnowledgeGraph
 from .rag import RAGIndex
-from .skills import Skill, SkillRegistry
-from .types import AIEcosystemError
+from .skills import Skill, SkillRegistry, write_skill_md
+from .types import AIEcosystemError, open_sqlite
 
 
 @dataclass
@@ -115,22 +115,29 @@ class CentralLearningHub:
         brain: Any = None,
         *,
         db_path: str | Path | None = None,
+        skills_dir: str | Path | None = None,
         skills: SkillRegistry | None = None,
         rag: RAGIndex | None = None,
         knowledge: KnowledgeGraph | KnowledgeBase | None = None,
     ) -> None:
         self.brain = brain
         self.db_path = Path(db_path) if db_path is not None else None
+        self.skills_dir = Path(skills_dir) if skills_dir is not None else None
         self.skills = skills if skills is not None else SkillRegistry()
-        self.rag = rag if rag is not None else RAGIndex(brain)
+        if self.skills_dir is not None and self.skills_dir.is_dir():
+            self.skills.discover(self.skills_dir)
+        base_dir = self.db_path.parent if self.db_path is not None else None
+        self.rag = rag if rag is not None else RAGIndex(
+            brain,
+            persist_path=(base_dir / "rag.sqlite") if base_dir is not None else None,
+        )
         if isinstance(knowledge, KnowledgeBase):
             self.knowledge = knowledge
         else:
-            self.knowledge = KnowledgeBase(
-                brain,
-                rag=self.rag,
-                graph=knowledge if knowledge is not None else KnowledgeGraph(),
+            kg = knowledge if knowledge is not None else KnowledgeGraph(
+                persist_path=(base_dir / "knowledge_graph.sqlite") if base_dir is not None else None,
             )
+            self.knowledge = KnowledgeBase(brain, rag=self.rag, graph=kg)
 
         self.experiences: list[ExperienceRecord] = []
         self.skill_metrics: dict[str, SkillMetrics] = {}
@@ -144,7 +151,7 @@ class CentralLearningHub:
     def _init_db(self) -> None:
         assert self.db_path is not None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(str(self.db_path)) as conn:
+        with open_sqlite(self.db_path) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS experiences (
@@ -171,7 +178,7 @@ class CentralLearningHub:
         assert self.db_path is not None
         self.experiences.clear()
         self.skill_metrics.clear()
-        with sqlite3.connect(str(self.db_path)) as conn:
+        with open_sqlite(self.db_path) as conn:
             rows = conn.execute(
                 "SELECT id, ts, agent_name, model, prompt, response, messages, "
                 "skills_used, tools_used, success, reward, feedback, elapsed_ms, metadata "
@@ -239,7 +246,7 @@ class CentralLearningHub:
         with self._lock:
             self._index_record(rec)
             if self.db_path is not None:
-                with sqlite3.connect(str(self.db_path), timeout=30.0) as conn:
+                with open_sqlite(self.db_path) as conn:
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO experiences
@@ -323,7 +330,7 @@ class CentralLearningHub:
                 rec.reward = float(reward)
                 rec.feedback = feedback
                 if self.db_path is not None:
-                    with sqlite3.connect(str(self.db_path)) as conn:
+                    with open_sqlite(self.db_path) as conn:
                         conn.execute(
                             "UPDATE experiences SET success = ?, reward = ?, feedback = ? WHERE id = ?",
                             (1 if rec.success else 0, rec.reward, rec.feedback, rec.id),
@@ -379,6 +386,7 @@ class CentralLearningHub:
                     kind="skill",
                     observations=[sk.description],
                 )
+                self._save_skill_md(sk)
                 return sk
             except Exception:
                 pass
@@ -391,7 +399,13 @@ class CentralLearningHub:
             instructions="Follow these verified patterns:\n" + "\n".join(summary_lines),
             tags=["distilled"],
         )
+        self._save_skill_md(sk)
         return sk
+
+    def _save_skill_md(self, sk: Skill) -> Path | None:
+        if self.skills_dir is None:
+            return None
+        return write_skill_md(self.skills_dir, sk)
 
     def export_dataset(
         self,
@@ -515,6 +529,7 @@ class LargeLab:
         self.hub = hub if hub is not None else CentralLearningHub(
             brain,
             db_path=self.workspace / "central_learning.sqlite",
+            skills_dir=self.workspace / "skills",
         )
         self.agents: dict[str, Agent] = {}
         self.training_runs: list[TrainingRun] = []
