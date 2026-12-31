@@ -14,8 +14,11 @@ from .agent import (
     ToolRegistry,
     tool,
 )
+from .agi import AGI, AGIAgent
 from .app import AIEcosystem, Ecosystem
 from .brain import Brain
+from .cli import TerminalUI
+from .cli import main as cli_main
 from .catalog import (
     Capabilities,
     CapabilityName,
@@ -50,6 +53,7 @@ from .container_mcp import (
     MCPServerConfig,
     MCPToolInfo,
 )
+from .cron import CronExpression, CronJob, CronManager, RunningTask
 from .graph import (
     END,
     START,
@@ -71,6 +75,8 @@ from .largelab import (
     SkillMetrics,
     TrainingRun,
 )
+from .plugins import Plugin, PluginManager, PluginManifest, RegistryHub
+from .policy import HookRegistry, PermissionPolicy
 from .models import (
     ChatModel,
     EmbeddingModel,
@@ -82,7 +88,8 @@ from .models import (
     UpscaleModel,
 )
 from .rag import BM25Index, Document, RAGAnswer, RAGIndex, SearchHit, chunk_text
-from .skills import Skill, SkillRegistry, skill
+from .skills import Skill, SkillManager, SkillRegistry, skill
+from .system import SystemCommandResult, SystemToolkit
 from .types import (
     AIEcosystemError,
     ChatResult,
@@ -99,8 +106,11 @@ from .types import (
     UpscaleResult,
 )
 from .unix_transport import UnixBrainTransport
+from .web import http_request, web_fetch, web_tools
 
 __all__ = [
+    "AGI",
+    "AGIAgent",
     "AIEcosystem",
     "AIEcosystemError",
     "Agent",
@@ -123,6 +133,9 @@ __all__ = [
     "ContainerExecResult",
     "ContainerMCPServer",
     "ContainerRuntime",
+    "CronExpression",
+    "CronJob",
+    "CronManager",
     "DebugEvent",
     "Document",
     "END",
@@ -137,6 +150,7 @@ __all__ = [
     "GraphMap",
     "GraphRunResult",
     "GraphTraceStep",
+    "HookRegistry",
     "ImageGenModel",
     "ImageInput",
     "ImageResult",
@@ -165,17 +179,24 @@ __all__ = [
     "ModelSet",
     "OcrModel",
     "OnnxModel",
+    "PermissionPolicy",
+    "Plugin",
+    "PluginManager",
+    "PluginManifest",
     "ProviderName",
     "Providers",
     "RAGAnswer",
     "RAGIndex",
+    "RegistryHub",
     "Relation",
+    "RunningTask",
     "START",
     "SchedulerName",
     "Schedulers",
     "SearchHit",
     "SegmentResult",
     "Skill",
+    "SkillManager",
     "SkillMetrics",
     "SkillRegistry",
     "SoulKindName",
@@ -184,8 +205,11 @@ __all__ = [
     "SoulMemoryEntry",
     "SoulSnapshot",
     "StateGraph",
+    "SystemCommandResult",
+    "SystemToolkit",
     "TaskTypeName",
     "TaskTypes",
+    "TerminalUI",
     "Tool",
     "ToolRegistry",
     "TrainingRun",
@@ -193,8 +217,12 @@ __all__ = [
     "UpscaleModel",
     "UpscaleResult",
     "chunk_text",
+    "cli_main",
     "discover_catalog",
+    "http_request",
     "scan_model_path",
     "skill",
     "tool",
+    "web_fetch",
+    "web_tools",
 ]
