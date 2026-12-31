@@ -4,14 +4,27 @@ from __future__ import annotations
 
 import base64
 import math
+import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from operator import mul
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 class AIEcosystemError(RuntimeError):
     """Raised when a Brain IPC, API, config, or model operation fails."""
+
+
+@contextmanager
+def open_sqlite(path: str | Path, *, timeout: float = 30.0) -> Iterator[sqlite3.Connection]:
+    """Open a SQLite connection that commits/rolls back and always closes on exit."""
+    conn = sqlite3.connect(str(path), timeout=timeout)
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 @dataclass
