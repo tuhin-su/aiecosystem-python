@@ -68,8 +68,44 @@ def _render_inline_md(line: str, *, color: bool) -> str:
     return out
 
 
+def _render_md_table(table_lines: list[str], *, color: bool) -> list[str]:
+    rows: list[list[str]] = []
+    for raw in table_lines:
+        cells = [c.strip() for c in raw.strip().strip("|").split("|")]
+        rows.append(cells)
+    if len(rows) < 2:
+        return [_render_inline_md(r, color=color) for r in table_lines]
+    # Check if row 1 is a separator like |---|---|
+    is_sep = all(re.match(r"^:?-{2,}:?$", c.replace(" ", "")) for c in rows[1] if c)
+    data_rows = [rows[0]] + rows[2:] if is_sep else rows
+    ncols = max(len(r) for r in data_rows)
+    widths = [0] * ncols
+    for r in data_rows:
+        for i in range(ncols):
+            cell = r[i] if i < len(r) else ""
+            widths[i] = max(widths[i], len(cell))
+
+    out: list[str] = []
+    for r_idx, r in enumerate(data_rows):
+        padded = []
+        for i in range(ncols):
+            cell = r[i] if i < len(r) else ""
+            rendered_cell = _render_inline_md(cell, color=color)
+            pad = " " * max(0, widths[i] - len(cell))
+            if color and r_idx == 0 and is_sep:
+                padded.append(f"{_Ansi.BOLD}{rendered_cell}{_Ansi.RESET}{pad}")
+            else:
+                padded.append(f"{rendered_cell}{pad}")
+        sep = f" {_Ansi.DIM}│{_Ansi.RESET} " if color else " | "
+        out.append(sep.join(padded))
+        if r_idx == 0 and is_sep:
+            bar = "─┼─".join("─" * w for w in widths)
+            out.append(f"{_Ansi.DIM}{bar}{_Ansi.RESET}" if color else bar)
+    return out
+
+
 def _render_markdown(text: str, *, color: bool) -> str:
-    """Render Markdown blocks (headings, bullets, blockquotes, rules, fenced code) for terminal UI."""
+    """Render Markdown blocks (headings, bullets, tables, blockquotes, rules, fenced code) for terminal UI."""
     if not color:
         return text
 
@@ -77,8 +113,10 @@ def _render_markdown(text: str, *, color: bool) -> str:
     lines = text.splitlines()
     out: list[str] = []
     in_code = False
+    i = 0
 
-    for raw in lines:
+    while i < len(lines):
+        raw = lines[i]
         stripped = raw.strip()
         if stripped.startswith("```"):
             lang = stripped[3:].strip()
@@ -89,20 +127,32 @@ def _render_markdown(text: str, *, color: bool) -> str:
             else:
                 in_code = False
                 out.append(f"{_Ansi.DIM}└{'─' * (width - 1)}{_Ansi.RESET}")
+            i += 1
             continue
 
         if in_code:
             out.append(f"{_Ansi.DIM}│{_Ansi.RESET} {_Ansi.CYAN}{raw}{_Ansi.RESET}")
+            i += 1
+            continue
+
+        if stripped.startswith("|") and stripped.endswith("|") and "|" in stripped[1:-1]:
+            tbl: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith("|") and lines[i].strip().endswith("|"):
+                tbl.append(lines[i])
+                i += 1
+            out.extend(_render_md_table(tbl, color=True))
             continue
 
         if re.match(r"^(?:---+|___+|\*\*\*+)$", stripped):
             out.append(f"{_Ansi.DIM}{'─' * width}{_Ansi.RESET}")
+            i += 1
             continue
 
         hm = re.match(r"^(#{1,4})\s+(.*)$", raw)
         if hm:
             heading = _render_inline_md(hm.group(2).strip(), color=True)
             out.append(f"{_Ansi.BOLD}{_Ansi.CYAN}{heading}{_Ansi.RESET}")
+            i += 1
             continue
 
         bm = re.match(r"^(\s*)[-*]\s+(.*)$", raw)
@@ -110,15 +160,18 @@ def _render_markdown(text: str, *, color: bool) -> str:
             indent = bm.group(1)
             body = _render_inline_md(bm.group(2), color=True)
             out.append(f"{indent}{_Ansi.CYAN}•{_Ansi.RESET} {body}")
+            i += 1
             continue
 
         qm = re.match(r"^>\s?(.*)$", raw)
         if qm:
             body = _render_inline_md(qm.group(1), color=True)
             out.append(f"{_Ansi.DIM}│{_Ansi.RESET} {body}")
+            i += 1
             continue
 
         out.append(_render_inline_md(raw, color=True))
+        i += 1
 
     if in_code:
         out.append(f"{_Ansi.DIM}└{'─' * (width - 1)}{_Ansi.RESET}")
@@ -1103,6 +1156,9 @@ class _InteractiveLineEditor:
 
         try:
             tty.setraw(fd)
+            raw_attrs = termios.tcgetattr(fd)
+            raw_attrs[1] = old_attrs[1]  # keep OPOST/ONLCR so \n -> \r\n for background writes
+            termios.tcsetattr(fd, termios.TCSANOW, raw_attrs)
             while True:
                 t_start, t_end, suggestions = _get_live_suggestions(buf, cursor, self.workspace)
                 cur_tok = buf[t_start:t_end] if suggestions else ""

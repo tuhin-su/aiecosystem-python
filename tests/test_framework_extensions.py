@@ -867,6 +867,11 @@ class TestFrameworkExtensions(unittest.TestCase):
             self.assertIn("└─", md_color)
             self.assertEqual(_render_markdown(md_in, color=False), md_in)
 
+            tbl_in = "| Tool | Desc |\n| --- | --- |\n| read_file | Read lines |"
+            tbl_out = _render_markdown(tbl_in, color=True)
+            self.assertIn("─┼─", tbl_out)
+            self.assertIn("read_file", tbl_out)
+
             # 8. Compact tool step summary & /expand (Ctrl+O) toggle
             fake_in5 = io.StringIO('USE_TOOL:read_file {"path": "demo.txt"}\n/expand\n/expand\n/exit\n')
             fake_out5 = io.StringIO()
