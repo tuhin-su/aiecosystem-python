@@ -175,7 +175,7 @@ class AGIAgent:
             policy=self.policy,
             hooks=self.hooks,
             lazy_tools=True,
-            core_tools=("read_file", "write_file", "edit_file", "list_dir", "search_code", "run_shell"),
+            core_tools=("read_file", "write_file", "edit_file", "list_dir", "search_code", "run_shell", "brain_models", "brain_call_model"),
             recent_tools_limit=5,
             **chat_params,
         )

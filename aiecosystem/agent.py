@@ -431,6 +431,100 @@ class Agent:
 
             self.tools.register(activate_skill)
 
+        if self.brain is not None:
+            brain_ref = self.brain
+
+            @tool(
+                name="brain_models",
+                description="List all live AIEcosystem Brain models, capabilities, loaded status, and compatible LoRAs.",
+            )
+            def brain_models() -> dict[str, Any]:
+                topo = brain_ref.topology()
+                ps = brain_ref.ps()
+                loras = brain_ref.loras(compatible_only=True)
+                models = [
+                    {
+                        "id": m.get("id"),
+                        "capabilities": m.get("capabilities") or [],
+                        "backend": m.get("backend"),
+                        "is_primary": bool(m.get("is_primary", False)),
+                    }
+                    for m in (topo.get("models") or [])
+                    if isinstance(m, dict)
+                ]
+                return {
+                    "active_model": ps.get("active_model"),
+                    "primary_model": ps.get("primary_model"),
+                    "models": models,
+                    "loras": [l.get("name") for l in loras if isinstance(l, dict) and l.get("name")],
+                }
+
+            @tool(
+                name="brain_call_model",
+                description="Call or test an internal AIEcosystem Brain model by ID (chat, thinking, embeddings, ocr, image_generation, upscale, segmentation, visual_features).",
+            )
+            def brain_call_model(
+                model: str,
+                prompt: str = "Reply with OK and your model role.",
+                image_path: str = "",
+                disable_thinking: bool = True,
+            ) -> dict[str, Any]:
+                t_start = time.perf_counter()
+                info = brain_ref.models.get(model)
+                caps = set(info.capabilities) if info else set()
+                if "embeddings" in caps:
+                    res = brain_ref.embed(prompt, model=model)
+                    return {
+                        "model": model,
+                        "status": "ok",
+                        "ms": round((time.perf_counter() - t_start) * 1000),
+                        "dimensions": res.dimensions,
+                    }
+                if "ocr" in caps and "chat" not in caps:
+                    if not image_path:
+                        return {"model": model, "status": "skipped", "reason": "ocr requires image_path"}
+                    res = brain_ref.ocr(image_path, prompt=prompt, model=model)
+                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "text": res.text[:300]}
+                if "image_generation" in caps:
+                    img = brain_ref.generate_image(prompt, model=model, width=512, height=512)
+                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "bytes": len(img.bytes_data)}
+                if "upscale" in caps or "image_upscale" in caps:
+                    if not image_path:
+                        return {"model": model, "status": "skipped", "reason": "upscale requires image_path"}
+                    up = brain_ref.upscale(image_path, model=model)
+                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "bytes": len(up.bytes_data)}
+                if "segmentation" in caps:
+                    if not image_path:
+                        return {"model": model, "status": "skipped", "reason": "segmentation requires image_path"}
+                    seg = brain_ref.segment(image_path, model=model)
+                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "keys": list(seg.keys())}
+                if "visual_features" in caps:
+                    if not image_path:
+                        return {"model": model, "status": "skipped", "reason": "visual_features requires image_path"}
+                    feat = brain_ref.features(image_path, model=model)
+                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "keys": list(feat.keys())}
+                if "text_encoder" in caps or "vae" in caps:
+                    return {"model": model, "status": "asset_only", "capabilities": list(caps)}
+                imgs = [image_path] if image_path else None
+                res = brain_ref.chat(
+                    prompt,
+                    model=model,
+                    images=imgs,
+                    internal_brain=False,
+                    disable_thinking=disable_thinking,
+                    max_tokens=256,
+                )
+                return {
+                    "model": model,
+                    "status": "ok",
+                    "ms": round((time.perf_counter() - t_start) * 1000),
+                    "text": res.text[:400],
+                }
+
+            for bt in (brain_models, brain_call_model):
+                if self.tools.get(bt.name) is None:
+                    self.tools.register(bt)
+
         if enable_multimodal_tools and self.brain is not None:
             brain_ref = self.brain
 
@@ -509,6 +603,8 @@ class Agent:
         seen: set[str] = set()
         candidates = [
             "list_tools",
+            "brain_models",
+            "brain_call_model",
             *self.core_tools,
             *self._recent_tool_names[-self.recent_tools_limit :],
             *self._discovered_tool_names,
