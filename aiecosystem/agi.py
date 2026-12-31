@@ -103,11 +103,59 @@ class AGIAgent:
             )
             return sub.run(task).text
 
-        tools.append(spawn_subagent)
+        @tool(
+            name="run_parallel_subagents",
+            description="Run multiple {role, task} specialist subagents in parallel and return their outputs.",
+        )
+        def run_parallel_subagents(tasks: list[dict[str, str]]) -> list[dict[str, str]]:
+            from concurrent.futures import ThreadPoolExecutor
+
+            if not tasks:
+                return []
+
+            def _run_one(item: dict[str, str]) -> dict[str, str]:
+                r = str(item.get("role") or "worker")
+                t = str(item.get("task") or "")
+                return {"role": r, "output": spawn_subagent(r, t)}
+
+            with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+                return list(pool.map(_run_one, tasks[:8]))
+
+        self._current_steps: list[dict[str, str]] = []
+        self.on_steps: Callable[[list[dict[str, str]]], None] | None = None
+
+        @tool(
+            name="update_steps",
+            description="Update the live progress checklist of steps ([{title, status}]).",
+        )
+        def update_steps(steps: list[dict[str, str]]) -> dict[str, Any]:
+            cleaned: list[dict[str, str]] = []
+            for st in steps[:12]:
+                cleaned.append(
+                    {
+                        "title": str(st.get("title") or "").strip(),
+                        "status": str(st.get("status") or "pending").strip(),
+                    }
+                )
+            self._current_steps = cleaned
+            if self.on_steps is not None:
+                self.on_steps(cleaned)
+            return {"ok": True, "count": len(cleaned), "steps": cleaned}
+
+        @tool(
+            name="save_artifact",
+            description="Save a structured Markdown report or plan artifact to ~/.agi/artifacts/<name>.md.",
+        )
+        def save_artifact(name: str, content: str) -> str:
+            path = self.save_artifact_file(name, content)
+            return str(path)
+
+        tools.extend([spawn_subagent, run_parallel_subagents, update_steps, save_artifact])
 
         prompt = system_prompt or (
             "You are AIEcosystem AGI, a fast local coding and system assistant. "
-            "Answer directly when no tool is needed. If you need a tool not in your active list, call search_tools."
+            "Answer directly when no tool is needed. "
+            f"You have {len(tools)}+ tools available (10 per page): call list_tools(page=1) to browse or filter them."
         )
         self.agent = Agent(
             brain,
@@ -167,6 +215,75 @@ class AGIAgent:
         if not sdir.is_dir():
             return []
         return sorted(p.stem for p in sdir.glob("*.json"))
+
+    # --- Artifact Persistence ---
+
+    def _artifacts_dir(self) -> Path:
+        return self.lab.workspace / "artifacts"
+
+    def save_artifact_file(self, name: str, content: str) -> Path:
+        safe = "".join(c if c.isalnum() or c in ("-", "_", ".") else "_" for c in name.strip()) or "artifact"
+        if not safe.endswith(".md"):
+            safe += ".md"
+        adir = self._artifacts_dir()
+        adir.mkdir(parents=True, exist_ok=True)
+        path = adir / safe
+        path.write_text(content.rstrip() + "\n", encoding="utf-8")
+        return path
+
+    def list_artifacts(self) -> list[str]:
+        adir = self._artifacts_dir()
+        if not adir.is_dir():
+            return []
+        return sorted(p.name for p in adir.glob("*.md"))
+
+    def read_artifact(self, name: str) -> str:
+        safe = name.strip()
+        if not safe.endswith(".md"):
+            safe += ".md"
+        path = self._artifacts_dir() / safe
+        if not path.is_file():
+            raise AIEcosystemError(f"Artifact '{name}' not found at {path}")
+        return path.read_text(encoding="utf-8")
+
+    def run_team(self, goal: str) -> AgentResult:
+        """Run a coordinated planner -> executor -> verifier AgentTeam on a goal."""
+        from .agent import AgentTeam
+
+        planner = Agent(
+            self.brain,
+            name="planner",
+            model=self.agent.model,
+            system="Break down the goal into clear, actionable steps.",
+            rag=self.hub.rag,
+            knowledge=self.hub.knowledge,
+            max_steps=4,
+        )
+        executor = Agent(
+            self.brain,
+            name="executor",
+            model=self.agent.model,
+            system="Execute the plan using workspace tools accurately.",
+            tools=self.agent.tools.list(),
+            lazy_tools=True,
+            core_tools=self.agent.core_tools,
+            max_steps=10,
+        )
+        verifier = Agent(
+            self.brain,
+            name="verifier",
+            model=self.agent.model,
+            system="Verify the work, run checks if applicable, and summarize results.",
+            tools=self.system.coding_tools(),
+            max_steps=6,
+        )
+        team = AgentTeam(
+            self.brain,
+            agents=[planner, executor, verifier],
+            supervisor_name="supervisor",
+            model=self.agent.model,
+        )
+        return team.run(goal)
 
     def _handle_slash_command(self, text: str) -> AgentResult | None:
         cmd, _, arg = text.strip().partition(" ")

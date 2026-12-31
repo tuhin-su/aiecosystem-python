@@ -139,6 +139,8 @@ class TerminalUI:
         self.color = (not plain) and is_tty and ("NO_COLOR" not in os.environ)
         self.auto_suggest: bool = False
         self._last_suggestions: list[str] = []
+        self.expand_tools: bool = False
+        self._last_steps: list[AgentStep] = []
 
     def _c(self, code: str, text: str, *, for_readline: bool = False) -> str:
         if not self.color:
@@ -165,38 +167,52 @@ class TerminalUI:
         self.out.write(f"\n{header}\n{meta}\n{hint}\n")
         self.out.flush()
 
+    def _render_step_expanded(self, step: AgentStep) -> None:
+        for tc, tout in zip(step.tool_calls, step.tool_outputs):
+            fn = tc.get("function") or {}
+            tname = str(fn.get("name") or "tool")
+            args = str(fn.get("arguments") or "{}")
+            if len(args) > 120:
+                args = args[:117] + "..."
+            raw_out = str(tout.get("content") or "")
+            preview = raw_out.replace("\n", " ")
+            if len(preview) > 220:
+                preview = preview[:217] + "..."
+            self.out.write(
+                f"  {self._c(_Ansi.YELLOW, '●')} {self._c(_Ansi.BOLD, tname)}({self._c(_Ansi.DIM, args)})\n"
+            )
+            self.out.write(
+                f"    {self._c(_Ansi.GREEN, '↳')} {self._c(_Ansi.DIM, preview)}\n"
+            )
+            if tname == "edit_file" and '"diff"' in raw_out:
+                try:
+                    diff_txt = json.loads(raw_out).get("diff") or ""
+                    if diff_txt:
+                        for dline in diff_txt.splitlines()[:14]:
+                            color = (
+                                _Ansi.GREEN
+                                if dline.startswith("+") and not dline.startswith("+++")
+                                else (_Ansi.RED if dline.startswith("-") and not dline.startswith("---") else _Ansi.DIM)
+                            )
+                            self.out.write(f"      {self._c(color, dline)}\n")
+                except Exception:
+                    pass
+
     def on_step(self, step: AgentStep) -> None:
-        if step.tool_calls:
-            for tc, tout in zip(step.tool_calls, step.tool_outputs):
-                fn = tc.get("function") or {}
-                tname = str(fn.get("name") or "tool")
-                args = str(fn.get("arguments") or "{}")
-                if len(args) > 90:
-                    args = args[:87] + "..."
-                raw_out = str(tout.get("content") or "")
-                preview = raw_out.replace("\n", " ")
-                if len(preview) > 100:
-                    preview = preview[:97] + "..."
-                self.out.write(
-                    f"  {self._c(_Ansi.YELLOW, '●')} {self._c(_Ansi.BOLD, tname)}({self._c(_Ansi.DIM, args)})\n"
-                )
-                self.out.write(
-                    f"    {self._c(_Ansi.GREEN, '↳')} {self._c(_Ansi.DIM, preview)}\n"
-                )
-                if tname == "edit_file" and '"diff"' in raw_out:
-                    try:
-                        diff_txt = json.loads(raw_out).get("diff") or ""
-                        if diff_txt:
-                            for dline in diff_txt.splitlines()[:14]:
-                                color = (
-                                    _Ansi.GREEN
-                                    if dline.startswith("+") and not dline.startswith("+++")
-                                    else (_Ansi.RED if dline.startswith("-") and not dline.startswith("---") else _Ansi.DIM)
-                                )
-                                self.out.write(f"      {self._c(color, dline)}\n")
-                    except Exception:
-                        pass
-            self.out.flush()
+        if not step.tool_calls:
+            return
+        self._last_steps.append(step)
+        if self.expand_tools:
+            self._render_step_expanded(step)
+        else:
+            names = [str((tc.get("function") or {}).get("name") or "tool") for tc in step.tool_calls]
+            summary = " · ".join(names[:4]) + (" …" if len(names) > 4 else "")
+            noun = "tool" if len(names) == 1 else "tools"
+            self.out.write(
+                f"  {self._c(_Ansi.YELLOW, '●')} Ran {len(names)} {noun} "
+                f"{self._c(_Ansi.DIM, f'({summary}) (Ctrl+O to expand)')}\n"
+            )
+        self.out.flush()
 
     def confirm_tool(self, tool_name: str, args: dict[str, Any], inp: IO[str], policy: PermissionPolicy) -> bool:
         args_preview = json.dumps(args, default=str)
@@ -232,6 +248,24 @@ class TerminalUI:
 
     def render_error(self, msg: str) -> None:
         self.out.write(f"{self._c(_Ansi.RED + _Ansi.BOLD, 'error:')} {msg}\n")
+        self.out.flush()
+
+    def render_steps(self, steps: list[dict[str, str]]) -> None:
+        if not steps:
+            return
+        icons = {
+            "done": self._c(_Ansi.GREEN, "✓"),
+            "in_progress": self._c(_Ansi.CYAN + _Ansi.BOLD, "▶"),
+            "failed": self._c(_Ansi.RED, "✗"),
+            "skipped": self._c(_Ansi.DIM, "−"),
+            "pending": self._c(_Ansi.DIM, "○"),
+        }
+        self.out.write(self._c(_Ansi.BOLD, "  Steps:") + "\n")
+        for st in steps:
+            status = str(st.get("status") or "pending").lower()
+            icon = icons.get(status, icons["pending"])
+            title = str(st.get("title") or "")
+            self.out.write(f"    {icon} {title}\n")
         self.out.flush()
 
     def render_suggestions(self, suggestions: list[str]) -> None:
@@ -287,10 +321,13 @@ def _generate_suggestions(agi: AGIAgent, topic: str = "", count: int = 3) -> lis
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 
 
-def _resolve_at_mentions(text: str, workspace: Path) -> tuple[str, list[Path]]:
-    """Attach @file text snippets and @image paths found inside workspace."""
-    import re
-
+def _resolve_at_mentions(
+    text: str,
+    workspace: Path,
+    *,
+    restrict_to_workspace: bool = False,
+) -> tuple[str, list[Path]]:
+    """Attach @file text snippets and @image paths (supports relative, ../, ~/, and / paths)."""
     ws = workspace.resolve()
     images: list[Path] = []
     attached_blocks: list[str] = []
@@ -300,11 +337,13 @@ def _resolve_at_mentions(text: str, workspace: Path) -> tuple[str, list[Path]]:
         rel = m.group(1).rstrip(".,:;")
         if not rel:
             continue
-        candidate = (ws / rel).resolve()
-        try:
-            candidate.relative_to(ws)
-        except ValueError:
-            continue
+        raw_p = Path(rel).expanduser()
+        candidate = raw_p.resolve() if raw_p.is_absolute() else (ws / raw_p).resolve()
+        if restrict_to_workspace:
+            try:
+                candidate.relative_to(ws)
+            except ValueError:
+                continue
         if not candidate.is_file() or candidate in seen:
             continue
         seen.add(candidate)
@@ -341,7 +380,13 @@ def _run_suggestion_index(agi: AGIAgent, num_str: str, ui: TerminalUI) -> bool:
     return True
 
 
-def _handle_cli_command(agi: AGIAgent, line: str, ui: TerminalUI) -> bool:
+def _handle_cli_command(
+    agi: AGIAgent,
+    line: str,
+    ui: TerminalUI,
+    *,
+    inp: IO[str] | None = None,
+) -> bool:
     """Handle CLI-extended slash commands. Returns True if handled."""
     cmd, _, arg = line.strip().partition(" ")
     cmd_low = cmd.lower()
@@ -350,6 +395,37 @@ def _handle_cli_command(agi: AGIAgent, line: str, ui: TerminalUI) -> bool:
     if cmd_low.startswith("/") and cmd_low[1:].isdigit():
         return _run_suggestion_index(agi, cmd_low[1:], ui)
 
+    if cmd_low in ("/keys", "/keybindings"):
+        ui.render_response(
+            "Key bindings:\n"
+            "  Up / Down        - History navigation\n"
+            "  Left / Right     - Move cursor\n"
+            "  Ctrl+Left/Right  - Jump by word (also Alt+B / Alt+F)\n"
+            "  Home / End       - Start / end of line (also Ctrl+A / Ctrl+E)\n"
+            "  Tab              - Autocomplete /commands, subcommands & @files\n"
+            "  Ctrl+R           - Reverse history search\n"
+            "  Ctrl+W / Ctrl+U  - Delete word / clear to start of line\n"
+            "  Ctrl+K / Ctrl+Y  - Kill to end of line / paste\n"
+            "  Ctrl+L           - Clear screen\n"
+            "  Ctrl+O           - Toggle expanded tool outputs (/expand)\n"
+            "  Ctrl+G           - Generate next-step suggestions (/suggestion)\n"
+            "  Ctrl+T           - Show session & model status (/status)\n"
+            "  Ctrl+C           - Cancel current task or clear prompt\n"
+            "  Ctrl+D           - Exit agi"
+        )
+        return True
+    if cmd_low in ("/expand", "/o"):
+        ui.expand_tools = not ui.expand_tools
+        state = "ON" if ui.expand_tools else "OFF"
+        if ui.expand_tools and ui._last_steps:
+            ui.out.write(ui._c(_Ansi.DIM, f"(Expanded tool outputs: {state})") + "\n")
+            for st in ui._last_steps:
+                ui._render_step_expanded(st)
+            ui.out.write("\n")
+            ui.out.flush()
+        else:
+            ui.render_response(f"Expanded tool outputs: {state}.")
+        return True
     if cmd_low == "/tools":
         names = [t.name for t in agi.agent.tools.list()]
         ui.render_response("Active tools (" + str(len(names)) + "):\n  " + ", ".join(names))
@@ -437,6 +513,72 @@ def _handle_cli_command(agi: AGIAgent, line: str, ui: TerminalUI) -> bool:
         if df.stdout.strip():
             out_txt += "\n\n" + df.stdout.strip()
         ui.render_response(out_txt)
+        return True
+    if cmd_low == "/teamwork":
+        if not arg:
+            ui.render_error("Usage: /teamwork <goal>")
+            return True
+        t0 = time.perf_counter()
+        res = agi.run_team(arg)
+        dt = (time.perf_counter() - t0) * 1000.0
+        ui.render_response(res.text, elapsed_ms=dt, tool_calls=res.tool_calls_made)
+        return True
+    if cmd_low == "/artifact":
+        parts = arg.split(maxsplit=1)
+        sub = parts[0].lower() if parts else "list"
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub == "list":
+            items = agi.list_artifacts()
+            ui.render_response(
+                "Artifacts:\n  " + "\n  ".join(items) if items else "No artifacts saved yet."
+            )
+            return True
+        if sub == "show" and rest:
+            ui.render_response(agi.read_artifact(rest))
+            return True
+        if sub == "save" and rest:
+            name, _, body = rest.partition(" ")
+            p = agi.save_artifact_file(name, body or "# Artifact\n")
+            ui.render_response(f"Saved artifact to {p}.")
+            return True
+        ui.render_error("Usage: /artifact [list|show <name>|save <name> <markdown>]")
+        return True
+    if cmd_low == "/steps":
+        if not agi._current_steps:
+            ui.render_response("No active step checklist.")
+        else:
+            ui.render_steps(agi._current_steps)
+        return True
+    if cmd_low == "/grill-me":
+        topic = arg or "our current task"
+        q_res = agi.brain.chat(
+            f"Ask 3 short, high-impact clarifying questions (numbered 1..3) to align on: {topic}",
+            model=agi.agent.model,
+            system="Output only 3 concise numbered clarifying questions.",
+        )
+        qs = _parse_suggestions(q_res.text, limit=3)
+        if not qs:
+            ui.render_response(q_res.text)
+            return True
+        ui.out.write(f"\n{ui._c(_Ansi.MAGENTA + _Ansi.BOLD, 'Clarifying Questions:')}\n")
+        for i, q in enumerate(qs, start=1):
+            ui.out.write(f"  {ui._c(_Ansi.CYAN, f'[{i}]')} {q}\n")
+        ui.out.flush()
+        if inp is sys.stdin and hasattr(inp, "isatty") and inp.isatty():
+            answers: list[str] = []
+            for i, q in enumerate(qs, start=1):
+                try:
+                    ans = input(ui._c(_Ansi.DIM, f"  Answer [{i}] (or Enter to skip): ", for_readline=True)).strip()
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if ans:
+                    answers.append(f"Q: {q}\nA: {ans}")
+            if answers:
+                agi.agent.memory.add("user", "Clarifications for " + topic + ":\n" + "\n".join(answers))
+                ui.render_response("Saved your answers to context. Ready to proceed.")
+                return True
+        ui.out.write("\n")
+        ui.out.flush()
         return True
     if cmd_low == "/policy":
         parts = arg.split()
@@ -664,11 +806,17 @@ def _handle_cli_command(agi: AGIAgent, line: str, ui: TerminalUI) -> bool:
             "  /stream <prompt>  - Stream response tokens live\n"
             "  /suggestion [n|on|off] - Next-step suggestions (n+n) & /1../3 quick run\n"
             "  /goal <objective> - Autonomous multi-step goal execution\n"
+            "  /teamwork <goal>  - Run planner/executor/verifier AgentTeam\n"
+            "  /grill-me <topic> - Clarifying interview to align on requirements\n"
+            "  /artifact <subcmd>- List, show, or save Markdown artifacts\n"
+            "  /steps            - Show current task step checklist\n"
             "  /compact          - Summarize memory to free context window\n"
             "  /model [id]       - Show or switch active model\n"
             "  /status           - Show workspace, model, tools & session info\n"
             "  /diff             - Show workspace git status & diff summary\n"
             "  /policy [mode tool] - View or set tool permissions (allow|ask|deny)\n"
+            "  /expand (Ctrl+O)  - Toggle expanded tool call outputs\n"
+            "  /keys             - Show all keyboard shortcuts\n"
             "  /exit             - Quit terminal UI"
         )
         ui.render_response(base + extra)
@@ -677,7 +825,8 @@ def _handle_cli_command(agi: AGIAgent, line: str, ui: TerminalUI) -> bool:
 
 
 _CLI_COMMANDS = [
-    "/help", "/tools", "/status", "/context", "/model", "/compact", "/goal", "/diff", "/policy",
+    "/help", "/tools", "/keys", "/expand", "/status", "/context", "/model", "/compact",
+    "/goal", "/teamwork", "/grill-me", "/artifact", "/steps", "/diff", "/policy",
     "/learn", "/graph", "/cron", "/plugin", "/skill", "/hub",
     "/sessions", "/save", "/resume", "/stream", "/suggestion", "/suggest",
     "/plan", "/rag", "/kg", "/skills", "/distill", "/stats", "/sys", "/clear", "/exit",
@@ -688,6 +837,7 @@ _CLI_SUBCOMMANDS: dict[str, list[str]] = {
     "/plugin": ["list", "install", "enable", "disable", "rm"],
     "/hub": ["search", "install"],
     "/cron": ["list", "tasks", "add", "run", "kill", "pause", "resume", "rm"],
+    "/artifact": ["list", "show", "save"],
     "/suggestion": ["on", "off", "1", "2", "3"],
     "/suggest": ["on", "off", "1", "2", "3"],
     "/policy": ["allow", "ask", "deny"],
@@ -696,19 +846,41 @@ _CLI_SUBCOMMANDS: dict[str, list[str]] = {
 
 def _complete_workspace_paths(text: str, workspace: Path) -> list[str]:
     try:
-        clean = text.lstrip("@")
         prefix_at = "@" if text.startswith("@") else ""
-        if "/" in clean:
+        clean = text[1:] if prefix_at else text
+        if clean.startswith("~/"):
+            home = Path.home()
+            rest = clean[2:]
+            if "/" in rest:
+                parent_str, _, partial = rest.rpartition("/")
+                search_dir = (home / parent_str).resolve()
+                dir_prefix = "~/" + parent_str + "/"
+            else:
+                search_dir = home
+                partial = rest
+                dir_prefix = "~/"
+        elif "/" in clean:
             parent_str, _, partial = clean.rpartition("/")
-            search_dir = (workspace / parent_str) if parent_str else workspace
-            dir_prefix = parent_str + "/"
+            if clean.startswith("/"):
+                search_dir = Path(parent_str or "/").resolve()
+                dir_prefix = (parent_str or "") + "/"
+            else:
+                search_dir = (workspace / parent_str).resolve()
+                dir_prefix = parent_str + "/"
         else:
-            search_dir = workspace
+            search_dir = workspace.resolve()
             partial = clean
             dir_prefix = ""
+
         if not search_dir.is_dir():
             return []
+
         matches: list[str] = []
+        if partial in (".", ".."):
+            matches.append(f"{prefix_at}{dir_prefix}../")
+            if partial == ".":
+                matches.append(f"{prefix_at}{dir_prefix}./")
+
         for entry in sorted(search_dir.iterdir(), key=lambda p: p.name):
             if entry.name.startswith(".") and not partial.startswith("."):
                 continue
@@ -718,6 +890,42 @@ def _complete_workspace_paths(text: str, workspace: Path) -> list[str]:
         return matches[:50]
     except Exception:
         return []
+
+
+_GNU_READLINE_BINDINGS = (
+    "set editing-mode emacs",
+    "set show-all-if-ambiguous on",
+    "set completion-ignore-case on",
+    "tab: complete",
+    r'"\e[A": previous-history',
+    r'"\e[B": next-history',
+    r'"\eOA": previous-history',
+    r'"\eOB": next-history',
+    r'"\e[C": forward-char',
+    r'"\e[D": backward-char',
+    r'"\eOC": forward-char',
+    r'"\eOD": backward-char',
+    r'"\e[H": beginning-of-line',
+    r'"\e[F": end-of-line',
+    r'"\eOH": beginning-of-line',
+    r'"\eOF": end-of-line',
+    r'"\e[1~": beginning-of-line',
+    r'"\e[4~": end-of-line',
+    r'"\e[3~": delete-char',
+    r'"\e[1;5C": forward-word',
+    r'"\e[1;5D": backward-word',
+    r'"\e[5C": forward-word',
+    r'"\e[5D": backward-word',
+    r'"\C-l": clear-screen',
+    r'"\C-r": reverse-search-history',
+    r'"\C-w": unix-word-rubout',
+    r'"\C-u": unix-line-discard',
+    r'"\C-k": kill-line',
+    r'"\C-y": yank',
+    r'"\C-o": "\C-u/expand\n"',
+    r'"\C-g": "\C-u/suggestion\n"',
+    r'"\C-t": "\C-u/status\n"',
+)
 
 
 def _setup_readline(
@@ -740,7 +948,9 @@ def _setup_readline(
             line = readline.get_line_buffer()
             begidx = readline.get_begidx()
             before = line[:begidx].lstrip()
-            if not before:
+            if text.startswith("@"):
+                matches = _complete_workspace_paths(text, ws)
+            elif not before:
                 matches = [c for c in _CLI_COMMANDS if c.startswith(text)]
             else:
                 parts = before.split()
@@ -755,7 +965,11 @@ def _setup_readline(
         if "libedit" in (readline.__doc__ or ""):
             readline.parse_and_bind("bind ^I rl_complete")
         else:
-            readline.parse_and_bind("tab: complete")
+            for binding in _GNU_READLINE_BINDINGS:
+                try:
+                    readline.parse_and_bind(binding)
+                except Exception:
+                    pass
 
         if history_path is not None:
             readline.set_history_length(1000)
@@ -836,13 +1050,14 @@ def run_repl(
     history_path = (
         agi.hub.db_path.parent / "cli_history"
         if getattr(agi.hub, "db_path", None) is not None
-        else Path.home() / ".aiecosystem_history"
+        else Path.home() / ".agi" / "cli_history"
     )
     save_history = _setup_readline(
         inp,
         workspace=Path(agi.workspace),
         history_path=history_path,
     )
+    agi.on_steps = renderer.render_steps
     renderer.banner(agi)
 
     try:
@@ -886,7 +1101,7 @@ def run_repl(
                 break
             if clean.startswith("/"):
                 try:
-                    if _handle_cli_command(agi, clean, renderer):
+                    if _handle_cli_command(agi, clean, renderer, inp=inp):
                         continue
                 except KeyboardInterrupt:
                     renderer.out.write("\n" + renderer._c(_Ansi.YELLOW, "(Task stopped)") + "\n")
@@ -897,6 +1112,7 @@ def run_repl(
                     continue
 
             t0 = time.perf_counter()
+            renderer._last_steps.clear()
             spinner = _Spinner(renderer.out, enabled=use_readline)
 
             def _on_step(step: AgentStep) -> None:
@@ -905,7 +1121,11 @@ def run_repl(
 
             spinner.start()
             try:
-                resolved_prompt, attached_images = _resolve_at_mentions(clean, Path(agi.workspace))
+                resolved_prompt, attached_images = _resolve_at_mentions(
+                    clean,
+                    Path(agi.workspace),
+                    restrict_to_workspace=agi.policy.restrict_to_workspace,
+                )
                 res = agi.chat(
                     resolved_prompt,
                     images=attached_images or None,
@@ -936,7 +1156,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-p", "--prompt", help="Run a single prompt in headless/CI mode and exit")
     p.add_argument("-i", "--interactive", action="store_true", help="Force interactive Terminal UI REPL")
     p.add_argument("--workspace", default=".", help="Workspace directory (default: .)")
-    p.add_argument("--lab-dir", default="data/largelab", help="Central LargeLab storage dir")
+    p.add_argument(
+        "--lab-dir",
+        default=str(Path.home() / ".agi"),
+        help="Central AGI storage dir (default: ~/.agi)",
+    )
     p.add_argument("--model", default=None, help="Override Brain model ID")
     p.add_argument("--sockfile", default=None, help="Custom Brain Unix socket path")
     p.add_argument(
@@ -1020,7 +1244,11 @@ def main(
 
         if prompt_text is not None:
             t0 = time.perf_counter()
-            resolved_prompt, at_images = _resolve_at_mentions(prompt_text, Path(agi.workspace))
+            resolved_prompt, at_images = _resolve_at_mentions(
+                prompt_text,
+                Path(agi.workspace),
+                restrict_to_workspace=agi.policy.restrict_to_workspace,
+            )
             cli_images = [Path(p) for p in (args.image or [])] + at_images
             res = agi.chat(
                 resolved_prompt,

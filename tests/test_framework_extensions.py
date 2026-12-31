@@ -184,6 +184,17 @@ class TestFrameworkExtensions(unittest.TestCase):
             filtered = rag.search("parallel routing", top_k=5, where={"topic": "graph"})
             self.assertTrue(all(h.metadata["topic"] == "graph" for h in filtered))
 
+            # kNN mode & min_similarity threshold filter out unrelated chunks
+            knn_hits = rag.knn("python vector", k=2, min_similarity=0.5)
+            self.assertTrue(len(knn_hits) >= 1)
+            self.assertEqual(rag.knn("python vector", k=2, min_similarity=0.9999), [])
+
+            ag = Agent(mock_brain, rag=rag)
+            sys_short = ag._build_system_prompt("hi")
+            self.assertNotIn("Relevant RAG Context:", sys_short)
+            sys_rel = ag._build_system_prompt("python vector search")
+            self.assertIn("Relevant RAG Context:", sys_rel)
+
             ans = rag.query("How does SDK connect?", top_k=1)
             self.assertIn("ECHO", ans.text)
             self.assertEqual(len(ans.hits), 1)
@@ -591,16 +602,22 @@ class TestFrameworkExtensions(unittest.TestCase):
             r_sub = agi.chat('USE_TOOL:spawn_subagent {"role": "reviewer", "task": "Review hello.py"}')
             self.assertIn("ECHO", r_sub.text)
 
-            # Lazy tools: only search_tools + core_tools + recent tools are sent, not all 55+
+            # Lazy tools: only list_tools + core_tools + recent tools are sent, not all 55+
             initial_tools = agi.agent._active_tool_schemas()
             self.assertIsNotNone(initial_tools)
             initial_names = [t["function"]["name"] for t in initial_tools]  # type: ignore[index]
-            self.assertEqual(initial_names[0], "search_tools")
+            self.assertEqual(initial_names[0], "list_tools")
             self.assertLess(len(initial_names), 10)
             self.assertIn("spawn_subagent", agi.agent._recent_tool_names)
 
-            # search_tools discovers and activates matching tools on demand
-            agi.chat('USE_TOOL:search_tools {"query": "screenshot"}')
+            # list_tools supports pagination (10 per page) and keyword filtering
+            page1 = agi.agent.tools.get("list_tools").fn(page=1, page_size=10)  # type: ignore[union-attr]
+            self.assertEqual(page1["page"], 1)
+            self.assertEqual(len(page1["tools"]), 10)
+            self.assertGreater(page1["total_pages"], 1)
+            self.assertTrue(page1["has_next"])
+
+            agi.chat('USE_TOOL:list_tools {"query": "screenshot"}')
             after_search = [t["function"]["name"] for t in (agi.agent._active_tool_schemas() or [])]
             self.assertIn("take_screenshot", after_search)
 
@@ -651,12 +668,17 @@ class TestFrameworkExtensions(unittest.TestCase):
 
             self.assertTrue(build_parser().parse_args([]).auto_start)
             self.assertFalse(build_parser().parse_args(["--no-auto-start"]).auto_start)
+            self.assertEqual(build_parser().parse_args([]).lab_dir, str(Path.home() / ".agi"))
 
             (ws / "subdir").mkdir()
             (ws / "subdir" / "app.py").write_text("print(1)", encoding="utf-8")
             self.assertEqual(_complete_workspace_paths("dem", ws), ["demo.txt"])
             self.assertEqual(_complete_workspace_paths("sub", ws), ["subdir/"])
             self.assertEqual(_complete_workspace_paths("@subdir/", ws), ["@subdir/app.py"])
+            self.assertIn("@../", _complete_workspace_paths("@..", ws))
+            self.assertIn("@../ws/", _complete_workspace_paths("@../", ws))
+            self.assertIn("@../../", _complete_workspace_paths("@../..", ws))
+            self.assertTrue(any(m.startswith("@/") for m in _complete_workspace_paths("@/", ws)))
 
             color_ui = TerminalUI(out=io.StringIO(), plain=False)
             color_ui.color = True
@@ -749,6 +771,65 @@ class TestFrameworkExtensions(unittest.TestCase):
             self.assertIn("┌─ python", md_color)
             self.assertIn("└─", md_color)
             self.assertEqual(_render_markdown(md_in, color=False), md_in)
+
+            # 8. Compact tool step summary & /expand (Ctrl+O) toggle
+            fake_in5 = io.StringIO('USE_TOOL:read_file {"path": "demo.txt"}\n/expand\n/expand\n/exit\n')
+            fake_out5 = io.StringIO()
+            rc6 = cli_main(
+                ["--workspace", str(ws), "--lab-dir", str(lab_dir), "--plain", "-i"],
+                brain=mock_brain,
+                stdin=fake_in5,
+                stdout=fake_out5,
+            )
+            self.assertEqual(rc6, 0)
+            out5 = fake_out5.getvalue()
+            self.assertIn("(Ctrl+O to expand)", out5)
+            self.assertIn("(Expanded tool outputs: ON)", out5)
+            self.assertIn("↳ ", out5)
+            self.assertIn("Expanded tool outputs: OFF.", out5)
+
+            # 9. /artifact, /steps, /grill-me, /teamwork, update_steps, save_artifact, run_parallel_subagents
+            fake_in6 = io.StringIO(
+                "/artifact save plan # Plan\\n- step 1\n"
+                "/artifact list\n"
+                "/artifact show plan\n"
+                'USE_TOOL:update_steps {"steps": [{"title": "Step A", "status": "done"}]}\n'
+                "/steps\n"
+                "/grill-me caching\n"
+                "/teamwork Build summary\n"
+                'USE_TOOL:run_parallel_subagents {"tasks": [{"role": "a", "task": "t1"}, {"role": "b", "task": "t2"}]}\n'
+                "/exit\n"
+            )
+            fake_out6 = io.StringIO()
+            rc7 = cli_main(
+                ["--workspace", str(ws), "--lab-dir", str(lab_dir), "--plain", "-i"],
+                brain=mock_brain,
+                stdin=fake_in6,
+                stdout=fake_out6,
+            )
+            self.assertEqual(rc7, 0)
+            out6 = fake_out6.getvalue()
+            self.assertIn("Saved artifact to", out6)
+            self.assertIn("plan.md", out6)
+            self.assertIn("Step A", out6)
+            self.assertIn("Clarifying Questions:", out6)
+
+            # 10. /keys & readline key bindings table
+            from aiecosystem.cli import _GNU_READLINE_BINDINGS
+
+            self.assertTrue(any(r'"\C-o"' in b for b in _GNU_READLINE_BINDINGS))
+            self.assertTrue(any(r'"\e[1;5C"' in b for b in _GNU_READLINE_BINDINGS))
+            fake_in7 = io.StringIO("/keys\n/exit\n")
+            fake_out7 = io.StringIO()
+            rc8 = cli_main(
+                ["--workspace", str(ws), "--lab-dir", str(lab_dir), "--plain", "-i"],
+                brain=mock_brain,
+                stdin=fake_in7,
+                stdout=fake_out7,
+            )
+            self.assertEqual(rc8, 0)
+            self.assertIn("Key bindings:", fake_out7.getvalue())
+            self.assertIn("Ctrl+O", fake_out7.getvalue())
 
     def test_cron_manager_scheduler_tasks_kill_and_cli(self) -> None:
         import io

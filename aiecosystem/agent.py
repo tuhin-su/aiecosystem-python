@@ -385,34 +385,47 @@ class Agent:
                     if self.tools.get(t.name) is None:
                         self.tools.register(t)
 
-        if self.lazy_tools and len(self.tools) > 0 and self.tools.get("search_tools") is None:
+        if self.lazy_tools and len(self.tools) > 0 and self.tools.get("list_tools") is None:
             agent_ref = self
 
             @tool(
-                name="search_tools",
-                description="Search available tools by keyword and activate matching tools for use.",
+                name="list_tools",
+                description="List available tools with pagination (10 per page) and optional keyword filter; activates listed tools.",
             )
-            def search_tools(query: str = "", limit: int = 8) -> list[dict[str, str]]:
+            def list_tools(page: int = 1, page_size: int = 10, query: str = "") -> dict[str, Any]:
                 tokens = [tok for tok in query.lower().replace("_", " ").split() if tok and tok not in ("*", "all")]
-                scored: list[tuple[int, Tool]] = []
-                for t in agent_ref.tools.list():
-                    if t.name == "search_tools":
-                        continue
-                    hay = f"{t.name.replace('_', ' ')} {t.description}".lower()
-                    if not tokens:
-                        scored.append((1, t))
-                    else:
+                all_tools = [t for t in agent_ref.tools.list() if t.name != "list_tools"]
+                if tokens:
+                    scored: list[tuple[int, Tool]] = []
+                    for t in all_tools:
+                        hay = f"{t.name.replace('_', ' ')} {t.description}".lower()
                         score = sum(2 if tok in t.name.lower() else (1 if tok in hay else 0) for tok in tokens)
                         if score > 0:
                             scored.append((score, t))
-                scored.sort(key=lambda item: (-item[0], item[1].name))
-                picked = [t for _, t in scored[: max(1, min(limit, 20))]]
+                    scored.sort(key=lambda item: (-item[0], item[1].name))
+                    filtered = [t for _, t in scored]
+                else:
+                    filtered = sorted(all_tools, key=lambda t: t.name)
+
+                psize = max(1, min(int(page_size), 20))
+                total = len(filtered)
+                total_pages = max(1, (total + psize - 1) // psize)
+                pg = max(1, min(int(page), total_pages))
+                start = (pg - 1) * psize
+                picked = filtered[start : start + psize]
                 for t in picked:
                     if t.name not in agent_ref._discovered_tool_names:
                         agent_ref._discovered_tool_names.append(t.name)
-                return [{"name": t.name, "description": t.description[:120]} for t in picked]
+                return {
+                    "page": pg,
+                    "page_size": psize,
+                    "total_tools": total,
+                    "total_pages": total_pages,
+                    "has_next": pg < total_pages,
+                    "tools": [{"name": t.name, "description": t.description[:100]} for t in picked],
+                }
 
-            self.tools.register(search_tools)
+            self.tools.register(list_tools)
 
     def _active_tool_schemas(self) -> list[dict[str, Any]] | None:
         if len(self.tools) == 0:
@@ -422,7 +435,7 @@ class Agent:
         active_names: list[str] = []
         seen: set[str] = set()
         candidates = [
-            "search_tools",
+            "list_tools",
             *self.core_tools,
             *self._recent_tool_names[-self.recent_tools_limit :],
             *self._discovered_tool_names,
@@ -444,7 +457,7 @@ class Agent:
         for tc in tool_calls:
             fn = tc.get("function") or {}
             name = str(fn.get("name") or "").strip()
-            if not name or name == "search_tools":
+            if not name or name == "list_tools":
                 continue
             if name in self._recent_tool_names:
                 self._recent_tool_names.remove(name)
@@ -456,18 +469,28 @@ class Agent:
         parts = [self.system]
         if self.skills is not None and len(self.skills) > 0:
             parts.append(self.skills.system_summary())
-        if self.rag is not None and len(self.rag) > 0:
-            hits = self.rag.search(user_prompt, top_k=3)
+        clean_q = user_prompt.strip()
+        if self.rag is not None and len(self.rag) > 0 and len(clean_q) >= 4:
+            hits = self.rag.knn(clean_q, k=2, min_similarity=0.38)
             if hits:
-                ctx = "\n".join(f"[{i}] {h.text}" for i, h in enumerate(hits, start=1))
-                parts.append(f"Relevant RAG Context:\n{ctx}")
-        if self.knowledge is not None:
+                ctx_lines: list[str] = []
+                budget = 600
+                for i, h in enumerate(hits, start=1):
+                    snippet = " ".join(h.text.split())[:240]
+                    entry = f"[{i}] ({h.score:.2f}) {snippet}"
+                    if budget - len(entry) < 0 and ctx_lines:
+                        break
+                    ctx_lines.append(entry)
+                    budget -= len(entry)
+                if ctx_lines:
+                    parts.append("Relevant RAG Context:\n" + "\n".join(ctx_lines))
+        if self.knowledge is not None and len(clean_q) >= 4:
             kg = self.knowledge.graph if isinstance(self.knowledge, KnowledgeBase) else self.knowledge
-            seeds = [e.id for e in kg.search_entities(user_prompt, top_k=3)]
+            seeds = [e.id for e in kg.search_entities(clean_q, top_k=3)]
             if seeds:
-                _, rels = kg.bfs_subgraph(seeds, max_hops=1, max_nodes=15)
+                _, rels = kg.bfs_subgraph(seeds, max_hops=1, max_nodes=10)
                 if rels:
-                    facts = "\n".join(f"- ({r.source}) -[{r.predicate}]-> ({r.target})" for r in rels)
+                    facts = "\n".join(f"- ({r.source}) -[{r.predicate}]-> ({r.target})" for r in rels[:8])
                     parts.append(f"Relevant Knowledge Graph Facts:\n{facts}")
         return "\n\n".join(p for p in parts if p)
 

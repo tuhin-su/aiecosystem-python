@@ -388,6 +388,7 @@ class RAGIndex:
         mode: str = "hybrid",
         where: dict[str, Any] | Callable[[dict[str, Any]], bool] | None = None,
         rrf_k: int = 60,
+        min_score: float = 0.0,
     ) -> list[SearchHit]:
         if not self._chunks or top_k <= 0:
             return []
@@ -399,7 +400,7 @@ class RAGIndex:
                 return []
 
         use_sparse = mode in ("hybrid", "sparse", "bm25")
-        use_dense = mode in ("hybrid", "dense", "vector")
+        use_dense = mode in ("hybrid", "dense", "vector", "knn")
 
         sparse_scores: dict[int, float] = {}
         if use_sparse:
@@ -418,11 +419,19 @@ class RAGIndex:
                         dense_scores[idx] = sum(map(mul, qv, cv))
 
         if mode in ("sparse", "bm25"):
-            ranked = sorted(sparse_scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
+            ranked = [
+                (idx, sc)
+                for idx, sc in sorted(sparse_scores.items(), key=lambda x: x[1], reverse=True)
+                if sc >= min_score
+            ][:top_k]
             return [self._make_hit(idx, sc, sparse_score=sc) for idx, sc in ranked]
 
-        if mode in ("dense", "vector"):
-            ranked = sorted(dense_scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
+        if mode in ("dense", "vector", "knn"):
+            ranked = [
+                (idx, sc)
+                for idx, sc in sorted(dense_scores.items(), key=lambda x: x[1], reverse=True)
+                if sc >= min_score
+            ][:top_k]
             return [self._make_hit(idx, sc, dense_score=sc) for idx, sc in ranked]
 
         # Hybrid Reciprocal Rank Fusion (RRF)
@@ -436,7 +445,11 @@ class RAGIndex:
 
         if not rrf:
             return []
-        ranked = sorted(rrf.items(), key=lambda x: x[1], reverse=True)[:top_k]
+        ranked = [
+            (idx, sc)
+            for idx, sc in sorted(rrf.items(), key=lambda x: x[1], reverse=True)
+            if sc >= min_score
+        ][:top_k]
         return [
             self._make_hit(
                 idx,
@@ -446,6 +459,26 @@ class RAGIndex:
             )
             for idx, sc in ranked
         ]
+
+    def knn(
+        self,
+        query: str,
+        *,
+        k: int = 3,
+        min_similarity: float = 0.35,
+        where: dict[str, Any] | Callable[[dict[str, Any]], bool] | None = None,
+    ) -> list[SearchHit]:
+        """k-Nearest Neighbors semantic retrieval with cosine similarity threshold (BM25 fallback if unembedded)."""
+        if not self._chunks or k <= 0:
+            return []
+        hits = self.search(query, top_k=k, mode="knn", where=where, min_score=min_similarity)
+        if hits:
+            return hits
+        # If no dense vectors exist in the index, fall back to positive-score BM25 matches.
+        has_vectors = any(c.vector is not None for c in self._chunks)
+        if not has_vectors:
+            return self.search(query, top_k=k, mode="bm25", where=where, min_score=1e-6)
+        return []
 
     def query(
         self,
