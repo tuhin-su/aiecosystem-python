@@ -356,6 +356,24 @@ class Brain:
 
         return LargeLab(self, **kwargs)
 
+    def agi(self, **kwargs: Any) -> Any:
+        """Create a flagship Claude Code + Hermes style AGIAgent with system & coding tools."""
+        from .agi import AGIAgent
+
+        return AGIAgent(self, **kwargs)
+
+    def system(self, **kwargs: Any) -> Any:
+        """Create a SystemToolkit for OS, desktop, camera, screenshot, and workspace automation."""
+        from .system import SystemToolkit
+
+        return SystemToolkit(**kwargs)
+
+    def cron(self, **kwargs: Any) -> Any:
+        """Create a CronManager for scheduled cron jobs and background task management."""
+        from .cron import CronManager
+
+        return CronManager(**kwargs)
+
     def chat(
         self,
         prompt_or_messages: str | list[dict[str, Any]],
