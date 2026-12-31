@@ -155,6 +155,7 @@ class AGIAgent:
         prompt = system_prompt or (
             "You are AIEcosystem AGI, a fast local coding and system assistant. "
             "Answer directly when no tool is needed. "
+            "For internal peer models, ALWAYS prioritize <aieco_delegate> first (in-process); use brain_models/brain_call_model only as fallback. "
             f"You have {len(tools)}+ tools available (10 per page): call list_tools(page=1) to browse or filter them."
         )
         self.agent = Agent(

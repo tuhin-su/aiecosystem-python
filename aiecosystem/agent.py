@@ -436,7 +436,7 @@ class Agent:
 
             @tool(
                 name="brain_models",
-                description="List all live AIEcosystem Brain models, capabilities, loaded status, and compatible LoRAs.",
+                description="Fallback tool: list live AIEcosystem Brain models and LoRAs (prefer internal <aieco_delegate> first when available).",
             )
             def brain_models() -> dict[str, Any]:
                 topo = brain_ref.topology()
@@ -461,7 +461,7 @@ class Agent:
 
             @tool(
                 name="brain_call_model",
-                description="Call or test an internal AIEcosystem Brain model by ID (chat, thinking, embeddings, ocr, image_generation, upscale, segmentation, visual_features).",
+                description="Fallback tool: call/test an internal Brain model by ID if <aieco_delegate> was not used.",
             )
             def brain_call_model(
                 model: str,
@@ -512,7 +512,8 @@ class Agent:
                     images=imgs,
                     internal_brain=False,
                     disable_thinking=disable_thinking,
-                    max_tokens=256,
+                    max_tokens=1024,
+                    extra_params={"promote_primary": False},
                 )
                 return {
                     "model": model,
@@ -522,7 +523,8 @@ class Agent:
                 }
 
             for bt in (brain_models, brain_call_model):
-                if self.tools.get(bt.name) is None:
+                t_obj = getattr(bt, "_aieco_tool", bt)
+                if self.tools.get(t_obj.name) is None:
                     self.tools.register(bt)
 
         if enable_multimodal_tools and self.brain is not None:
