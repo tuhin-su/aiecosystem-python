@@ -127,8 +127,16 @@ def tool(
 class ToolRegistry:
     """Fast lookup and parallel execution registry for Agent tools."""
 
-    def __init__(self, tools: list[Tool | Callable[..., Any]] | None = None) -> None:
+    def __init__(
+        self,
+        tools: list[Tool | Callable[..., Any]] | None = None,
+        *,
+        policy: Any = None,
+        hooks: Any = None,
+    ) -> None:
         self._tools: dict[str, Tool] = {}
+        self.policy = policy
+        self.hooks = hooks
         if tools:
             for t in tools:
                 self.register(t)
@@ -162,7 +170,31 @@ class ToolRegistry:
         t = self._tools.get(name)
         if t is None:
             return json.dumps({"error": f"Unknown tool '{name}'"})
-        return t.invoke(arguments)
+        if isinstance(arguments, str):
+            try:
+                kwargs = json.loads(arguments) if arguments.strip() else {}
+            except Exception as exc:
+                return json.dumps({"error": f"Invalid JSON arguments: {exc}"})
+        else:
+            kwargs = dict(arguments)
+
+        if self.policy is not None and not self.policy.authorize(name, kwargs):
+            return json.dumps({"error": f"Permission denied for tool '{name}'"})
+
+        if self.hooks is not None:
+            kwargs = self.hooks.run_pre_tool(name, kwargs)
+
+        try:
+            res = t.fn(**kwargs)
+            out = res if isinstance(res, str) else json.dumps(res, default=str)
+        except Exception as exc:
+            if self.hooks is not None:
+                self.hooks.run_error(name, kwargs, exc)
+            return json.dumps({"error": str(exc)})
+
+        if self.hooks is not None:
+            out = self.hooks.run_post_tool(name, kwargs, out)
+        return out
 
     def execute_batch(
         self,
@@ -248,13 +280,17 @@ class Agent:
         container: Any = None,
         mcp_clients: list[Any] | None = None,
         lab: Any = None,
+        policy: Any = None,
+        hooks: Any = None,
         **default_chat_params: Any,
     ) -> None:
         self.brain = brain
         self.name = name
         self.model = model
         self.system = system
-        self.tools = ToolRegistry(tools)
+        self.policy = policy
+        self.hooks = hooks
+        self.tools = ToolRegistry(tools, policy=policy, hooks=hooks)
         self.skills = skills
         self.rag = rag
         self.knowledge = knowledge
