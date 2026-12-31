@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -203,3 +204,205 @@ class SkillRegistry:
         for sk in self._skills.values():
             lines.append(f"- {sk.name}: {sk.description}")
         return "\n".join(lines)
+
+    def remove(self, name: str) -> bool:
+        return self._skills.pop(name, None) is not None
+
+
+def write_skill_md(skills_dir: Path, sk: Skill) -> Path:
+    """Persist a Skill as <skills_dir>/<name>/SKILL.md with YAML frontmatter."""
+    sdir = skills_dir / sk.name
+    sdir.mkdir(parents=True, exist_ok=True)
+    tags_str = ", ".join(sk.tags)
+    md = (
+        f"---\nname: {sk.name}\ndescription: {sk.description}\n"
+        f"tags: [{tags_str}]\n---\n\n{sk.instructions}\n"
+    )
+    target = sdir / "SKILL.md"
+    target.write_text(md, encoding="utf-8")
+    sk.path = target
+    return target
+
+
+class SkillManager:
+    """Persistent SkillManager: create, update, remove, fetch public skills, and let AI modify its own skills."""
+
+    def __init__(
+        self,
+        *,
+        skills_dir: str | Path = "data/largelab/skills",
+        registry: SkillRegistry | None = None,
+        hub: Any = None,
+    ) -> None:
+        self.skills_dir = Path(skills_dir).expanduser().resolve()
+        self.registry = registry if registry is not None else SkillRegistry()
+        self._hub = hub
+        if self.skills_dir.is_dir():
+            self.registry.discover(self.skills_dir)
+
+    def _write_skill_md(self, sk: Skill) -> Path:
+        return write_skill_md(self.skills_dir, sk)
+
+    def list(self) -> list[Skill]:
+        return self.registry.list()
+
+    def get(self, name: str) -> Skill | None:
+        return self.registry.get(name)
+
+    def search(self, query: str, *, top_k: int = 5) -> list[Skill]:
+        return self.registry.match(query, top_k=top_k)
+
+    def create(
+        self,
+        name: str,
+        description: str,
+        instructions: str = "",
+        *,
+        tags: list[str] | None = None,
+    ) -> Skill:
+        clean_name = name.strip()
+        if not clean_name:
+            raise AIEcosystemError("Skill name cannot be empty")
+        sk = self.registry.add(
+            clean_name,
+            description.strip() or clean_name,
+            instructions.strip(),
+            tags=list(tags or []),
+        )
+        self._write_skill_md(sk)
+        return sk
+
+    def update(
+        self,
+        name: str,
+        *,
+        description: str | None = None,
+        instructions: str | None = None,
+        tags: list[str] | None = None,
+    ) -> Skill:
+        existing = self.registry.get(name.strip())
+        if existing is None:
+            raise AIEcosystemError(f"Skill '{name}' not found")
+        if description is not None:
+            existing.description = description.strip()
+        if instructions is not None:
+            existing.instructions = instructions.strip()
+        if tags is not None:
+            existing.tags = [str(t) for t in tags]
+        self._write_skill_md(existing)
+        return existing
+
+    def remove(self, name: str) -> bool:
+        clean = name.strip()
+        removed = self.registry.remove(clean)
+        sdir = self.skills_dir / clean
+        if sdir.is_dir():
+            shutil.rmtree(sdir)
+            removed = True
+        return removed
+
+    def fetch(self, source: str | Path, *, name: str | None = None) -> list[Skill]:
+        """Download and install a public skill (URL, GitHub owner/repo, or hub name) with zero login."""
+        from .plugins import PluginManager
+
+        pm = PluginManager(
+            plugins_dir=self.skills_dir.parent / "plugins",
+            skills_dir=self.skills_dir,
+            skill_registry=self.registry,
+            hub=self._hub,
+        )
+        return pm.install_skill(source, name=name)
+
+    def to_tools(self) -> list[Any]:
+        """Expose full self-skill management tools so Agents/AGI can create, update, fetch, and remove skills."""
+        from .agent import Tool
+
+        return [
+            Tool(
+                name="skill_list",
+                description="List all installed/available skills.",
+                parameters={"type": "object", "properties": {}, "required": []},
+                fn=lambda: [
+                    {"name": s.name, "description": s.description, "tags": s.tags}
+                    for s in self.list()
+                ],
+            ),
+            Tool(
+                name="skill_get",
+                description="Read the full instructions and metadata of a skill by name.",
+                parameters={
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "required": ["name"],
+                },
+                fn=lambda name: (
+                    {
+                        "name": sk.name,
+                        "description": sk.description,
+                        "instructions": sk.instructions,
+                        "tags": sk.tags,
+                    }
+                    if (sk := self.get(name)) is not None
+                    else {"error": f"Skill '{name}' not found"}
+                ),
+            ),
+            Tool(
+                name="skill_create",
+                description="Create and persist a new reusable skill (SKILL.md).",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "description": {"type": "string"},
+                        "instructions": {"type": "string"},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["name", "description", "instructions"],
+                },
+                fn=lambda name, description, instructions, tags=None: {
+                    "created": (sk := self.create(name, description, instructions, tags=tags)).name,
+                    "path": str(sk.path),
+                },
+            ),
+            Tool(
+                name="skill_update",
+                description="Update an existing skill's description, instructions, or tags (self-improvement).",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "description": {"type": "string"},
+                        "instructions": {"type": "string"},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["name"],
+                },
+                fn=lambda name, description=None, instructions=None, tags=None: {
+                    "updated": self.update(
+                        name, description=description, instructions=instructions, tags=tags
+                    ).name
+                },
+            ),
+            Tool(
+                name="skill_remove",
+                description="Remove a skill from memory and disk by name.",
+                parameters={
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "required": ["name"],
+                },
+                fn=lambda name: {"name": name, "removed": self.remove(name)},
+            ),
+            Tool(
+                name="skill_fetch",
+                description="Download and install a public skill from URL, GitHub (owner/repo), or hub name.",
+                parameters={
+                    "type": "object",
+                    "properties": {"source": {"type": "string"}, "name": {"type": "string"}},
+                    "required": ["source"],
+                },
+                fn=lambda source, name=None: {
+                    "fetched": [s.name for s in self.fetch(source, name=name)]
+                },
+            ),
+        ]
