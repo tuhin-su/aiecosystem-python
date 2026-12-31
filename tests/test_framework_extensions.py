@@ -340,6 +340,46 @@ class TestFrameworkExtensions(unittest.TestCase):
         self.assertLess(len(loop_res.steps), 10)
         self.assertTrue(any(ev["type"] == "loop_guard" for ev in loop_events))
 
+        # Live steering (steer_queue) & cooperative cancellation (cancel_event)
+        import queue as _queue
+        import threading as _threading
+
+        steer_q: _queue.Queue[str] = _queue.Queue()
+        cancel_ev = _threading.Event()
+        steer_events: list[dict[str, Any]] = []
+
+        class _SteerBrain:
+            def __init__(self) -> None:
+                self.step = 0
+
+            def chat(self, prompt_or_messages: Any, **kwargs: Any) -> ChatResult:
+                self.step += 1
+                if self.step == 1:
+                    steer_q.put("focus on security")
+                    return ChatResult(
+                        model="test",
+                        text="",
+                        tool_calls=[
+                            {"id": "s1", "type": "function", "function": {"name": "multiply", "arguments": '{"a": 2, "b": 2}'}}
+                        ],
+                    )
+                if self.step == 2:
+                    cancel_ev.set()
+                    return ChatResult(
+                        model="test",
+                        text="",
+                        tool_calls=[
+                            {"id": "s2", "type": "function", "function": {"name": "multiply", "arguments": '{"a": 3, "b": 3}'}}
+                        ],
+                    )
+                return ChatResult(model="test", text="unreachable")
+
+        st_agent = Agent(_SteerBrain(), name="steerer", tools=[multiply], max_steps=8)
+        st_res = st_agent.run("start", steer_queue=steer_q, cancel_event=cancel_ev, on_event=steer_events.append)
+        self.assertTrue(any(ev["type"] == "steer" and ev["message"] == "focus on security" for ev in steer_events))
+        self.assertTrue(any(ev["type"] == "cancelled" for ev in steer_events))
+        self.assertTrue(any(m.get("content") == "focus on security" for m in st_res.messages))
+
     def test_graph_map_parallel_cycles_and_exports(self) -> None:
         mock_brain = _MockBrain()
         agent = Agent(mock_brain, name="writer")

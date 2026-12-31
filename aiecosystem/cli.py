@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import re
 import shutil
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, IO
 
@@ -141,6 +143,20 @@ class TerminalUI:
         self._last_suggestions: list[str] = []
         self.expand_tools: bool = False
         self._last_steps: list[AgentStep] = []
+        self._output_lock = threading.RLock()
+        self._editor: Any = None
+
+    @contextmanager
+    def _coordinated_write(self) -> Iterator[None]:
+        with self._output_lock:
+            ed = self._editor
+            if ed is not None:
+                ed.clear_active_line()
+            try:
+                yield
+            finally:
+                if ed is not None:
+                    ed.redraw_active_line()
 
     def _c(self, code: str, text: str, *, for_readline: bool = False) -> str:
         if not self.color:
@@ -202,17 +218,18 @@ class TerminalUI:
         if not step.tool_calls:
             return
         self._last_steps.append(step)
-        if self.expand_tools:
-            self._render_step_expanded(step)
-        else:
-            names = [str((tc.get("function") or {}).get("name") or "tool") for tc in step.tool_calls]
-            summary = " · ".join(names[:4]) + (" …" if len(names) > 4 else "")
-            noun = "tool" if len(names) == 1 else "tools"
-            self.out.write(
-                f"  {self._c(_Ansi.YELLOW, '●')} Ran {len(names)} {noun} "
-                f"{self._c(_Ansi.DIM, f'({summary}) (Ctrl+O to expand)')}\n"
-            )
-        self.out.flush()
+        with self._coordinated_write():
+            if self.expand_tools:
+                self._render_step_expanded(step)
+            else:
+                names = [str((tc.get("function") or {}).get("name") or "tool") for tc in step.tool_calls]
+                summary = " · ".join(names[:4]) + (" …" if len(names) > 4 else "")
+                noun = "tool" if len(names) == 1 else "tools"
+                self.out.write(
+                    f"  {self._c(_Ansi.YELLOW, '●')} Ran {len(names)} {noun} "
+                    f"{self._c(_Ansi.DIM, f'({summary}) (Ctrl+O to expand)')}\n"
+                )
+            self.out.flush()
 
     def confirm_tool(self, tool_name: str, args: dict[str, Any], inp: IO[str], policy: PermissionPolicy) -> bool:
         args_preview = json.dumps(args, default=str)
@@ -234,21 +251,23 @@ class TerminalUI:
             self.out.flush()
 
     def render_response(self, text: str, *, elapsed_ms: float = 0.0, tool_calls: int = 0) -> None:
-        rendered = _render_markdown(text.rstrip(), color=self.color)
-        lines = rendered.splitlines() or [""]
-        bullet = self._c(_Ansi.CYAN + _Ansi.BOLD, "●")
-        self.out.write(f"\n{bullet} {lines[0]}\n")
-        for line in lines[1:]:
-            self.out.write(f"  {line}\n")
-        if elapsed_ms > 0 or tool_calls > 0:
-            meta = f"[{elapsed_ms:.0f}ms" + (f", {tool_calls} tools]" if tool_calls else "]")
-            self.out.write(f"  {self._c(_Ansi.DIM, meta)}\n")
-        self.out.write("\n")
-        self.out.flush()
+        with self._coordinated_write():
+            rendered = _render_markdown(text.rstrip(), color=self.color)
+            lines = rendered.splitlines() or [""]
+            bullet = self._c(_Ansi.CYAN + _Ansi.BOLD, "●")
+            self.out.write(f"\n{bullet} {lines[0]}\n")
+            for line in lines[1:]:
+                self.out.write(f"  {line}\n")
+            if elapsed_ms > 0 or tool_calls > 0:
+                meta = f"[{elapsed_ms:.0f}ms" + (f", {tool_calls} tools]" if tool_calls else "]")
+                self.out.write(f"  {self._c(_Ansi.DIM, meta)}\n")
+            self.out.write("\n")
+            self.out.flush()
 
     def render_error(self, msg: str) -> None:
-        self.out.write(f"{self._c(_Ansi.RED + _Ansi.BOLD, 'error:')} {msg}\n")
-        self.out.flush()
+        with self._coordinated_write():
+            self.out.write(f"{self._c(_Ansi.RED + _Ansi.BOLD, 'error:')} {msg}\n")
+            self.out.flush()
 
     def render_steps(self, steps: list[dict[str, str]]) -> None:
         if not steps:
@@ -260,27 +279,29 @@ class TerminalUI:
             "skipped": self._c(_Ansi.DIM, "−"),
             "pending": self._c(_Ansi.DIM, "○"),
         }
-        self.out.write(self._c(_Ansi.BOLD, "  Steps:") + "\n")
-        for st in steps:
-            status = str(st.get("status") or "pending").lower()
-            icon = icons.get(status, icons["pending"])
-            title = str(st.get("title") or "")
-            self.out.write(f"    {icon} {title}\n")
-        self.out.flush()
+        with self._coordinated_write():
+            self.out.write(self._c(_Ansi.BOLD, "  Steps:") + "\n")
+            for st in steps:
+                status = str(st.get("status") or "pending").lower()
+                icon = icons.get(status, icons["pending"])
+                title = str(st.get("title") or "")
+                self.out.write(f"    {icon} {title}\n")
+            self.out.flush()
 
     def render_suggestions(self, suggestions: list[str]) -> None:
         self._last_suggestions = list(suggestions)
-        if not suggestions:
-            self.out.write(self._c(_Ansi.DIM, "No suggestions available.") + "\n\n")
+        with self._coordinated_write():
+            if not suggestions:
+                self.out.write(self._c(_Ansi.DIM, "No suggestions available.") + "\n\n")
+                self.out.flush()
+                return
+            self.out.write(self._c(_Ansi.MAGENTA + _Ansi.BOLD, "Suggestions:") + "\n")
+            for idx, item in enumerate(suggestions, start=1):
+                self.out.write(f"  {self._c(_Ansi.CYAN, f'[{idx}]')} {item}\n")
+            self.out.write(
+                self._c(_Ansi.DIM, "Tip: run /suggestion <n> to execute, or /suggestion on|off for auto.") + "\n\n"
+            )
             self.out.flush()
-            return
-        self.out.write(self._c(_Ansi.MAGENTA + _Ansi.BOLD, "Suggestions:") + "\n")
-        for idx, item in enumerate(suggestions, start=1):
-            self.out.write(f"  {self._c(_Ansi.CYAN, f'[{idx}]')} {item}\n")
-        self.out.write(
-            self._c(_Ansi.DIM, "Tip: run /suggestion <n> to execute, or /suggestion on|off for auto.") + "\n\n"
-        )
-        self.out.flush()
 
 
 def _parse_suggestions(raw: str, limit: int = 4) -> list[str]:
@@ -816,6 +837,8 @@ def _handle_cli_command(
             "  /diff             - Show workspace git status & diff summary\n"
             "  /policy [mode tool] - View or set tool permissions (allow|ask|deny)\n"
             "  /expand (Ctrl+O)  - Toggle expanded tool call outputs\n"
+            "  /queue [clear]    - View or clear queued messages\n"
+            "  /steer <msg>      - Send live steering input to running agent (or !<msg>)\n"
             "  /keys             - Show all keyboard shortcuts\n"
             "  /exit             - Quit terminal UI"
         )
@@ -825,7 +848,7 @@ def _handle_cli_command(
 
 
 _CLI_COMMANDS = [
-    "/help", "/tools", "/keys", "/expand", "/status", "/context", "/model", "/compact",
+    "/help", "/tools", "/keys", "/expand", "/queue", "/steer", "/status", "/context", "/model", "/compact",
     "/goal", "/teamwork", "/grill-me", "/artifact", "/steps", "/diff", "/policy",
     "/learn", "/graph", "/cron", "/plugin", "/skill", "/hub",
     "/sessions", "/save", "/resume", "/stream", "/suggestion", "/suggest",
@@ -841,6 +864,7 @@ _CLI_SUBCOMMANDS: dict[str, list[str]] = {
     "/suggestion": ["on", "off", "1", "2", "3"],
     "/suggest": ["on", "off", "1", "2", "3"],
     "/policy": ["allow", "ask", "deny"],
+    "/queue": ["clear"],
 }
 
 
@@ -966,6 +990,8 @@ class _InteractiveLineEditor:
         self.color = color
         self.history: list[str] = []
         self._kill_buf = ""
+        self._lock = threading.RLock()
+        self._active_render: tuple[str, str, str, int, list[str], int] | None = None
         self._load_history()
 
     def _load_history(self) -> None:
@@ -1035,18 +1061,31 @@ class _InteractiveLineEditor:
         suggestions: list[str],
         sel_idx: int,
     ) -> None:
-        self.out.write(f"\r\033[J{prompt_styled}{buf}")
-        if suggestions:
-            for i, item in enumerate(suggestions):
-                if i == sel_idx:
-                    marker = f"\033[36;1m› {item}\033[0m" if self.color else f"> {item}"
-                else:
-                    marker = f"\033[2m  {item}\033[0m" if self.color else f"  {item}"
-                self.out.write(f"\r\n  {marker}")
-            self.out.write(f"\033[{len(suggestions)}A")
-        col = len(prompt_plain) + cursor
-        self.out.write("\r" + (f"\033[{col}C" if col > 0 else ""))
-        self.out.flush()
+        with self._lock:
+            self._active_render = (prompt_plain, prompt_styled, buf, cursor, suggestions, sel_idx)
+            self.out.write(f"\r\033[J{prompt_styled}{buf}")
+            if suggestions:
+                for i, item in enumerate(suggestions):
+                    if i == sel_idx:
+                        marker = f"\033[36;1m› {item}\033[0m" if self.color else f"> {item}"
+                    else:
+                        marker = f"\033[2m  {item}\033[0m" if self.color else f"  {item}"
+                    self.out.write(f"\r\n  {marker}")
+                self.out.write(f"\033[{len(suggestions)}A")
+            col = len(prompt_plain) + cursor
+            self.out.write("\r" + (f"\033[{col}C" if col > 0 else ""))
+            self.out.flush()
+
+    def clear_active_line(self) -> None:
+        with self._lock:
+            if self._active_render is not None:
+                self.out.write("\r\033[J")
+                self.out.flush()
+
+    def redraw_active_line(self) -> None:
+        with self._lock:
+            if self._active_render is not None:
+                self._render(*self._active_render)
 
     def read_line(self, prompt_plain: str = "> ", prompt_styled: str | None = None) -> str:
         import termios
@@ -1080,37 +1119,49 @@ class _InteractiveLineEditor:
                     raise EOFError()
 
                 if key in ("\r", "\n"):
-                    self.out.write("\r\033[J" + p_styled + buf + "\r\n")
-                    self.out.flush()
+                    with self._lock:
+                        self._active_render = None
+                        self.out.write("\r\033[J" + p_styled + buf + "\r\n")
+                        self.out.flush()
                     if buf.strip() and (not self.history or self.history[-1] != buf):
                         self.history.append(buf)
                     return buf
 
                 if key == "\x03":  # Ctrl+C
-                    self.out.write("\r\033[J" + p_styled + buf + "^C\r\n")
-                    self.out.flush()
+                    with self._lock:
+                        self._active_render = None
+                        self.out.write("\r\033[J" + p_styled + buf + "^C\r\n")
+                        self.out.flush()
                     raise KeyboardInterrupt()
 
                 if key == "\x04":  # Ctrl+D
                     if not buf:
-                        self.out.write("\r\033[J\r\n")
-                        self.out.flush()
+                        with self._lock:
+                            self._active_render = None
+                            self.out.write("\r\033[J\r\n")
+                            self.out.flush()
                         raise EOFError()
                     continue
 
                 if key == "\x0f":  # Ctrl+O
-                    self.out.write("\r\033[J\r\n")
-                    self.out.flush()
+                    with self._lock:
+                        self._active_render = None
+                        self.out.write("\r\033[J\r\n")
+                        self.out.flush()
                     return "/expand"
 
                 if key == "\x07":  # Ctrl+G
-                    self.out.write("\r\033[J\r\n")
-                    self.out.flush()
+                    with self._lock:
+                        self._active_render = None
+                        self.out.write("\r\033[J\r\n")
+                        self.out.flush()
                     return "/suggestion"
 
                 if key == "\x14":  # Ctrl+T
-                    self.out.write("\r\033[J\r\n")
-                    self.out.flush()
+                    with self._lock:
+                        self._active_render = None
+                        self.out.write("\r\033[J\r\n")
+                        self.out.flush()
                     return "/status"
 
                 if key == "\x0c":  # Ctrl+L
@@ -1381,6 +1432,160 @@ def run_repl(
         )
     agi.on_steps = renderer.render_steps
     renderer.banner(agi)
+
+    if editor is not None:
+        renderer._editor = editor
+        task_queue: queue.Queue[str] = queue.Queue()
+        steer_queue: queue.Queue[str] = queue.Queue()
+        busy_flag = threading.Event()
+        cancel_event = threading.Event()
+        stop_worker = threading.Event()
+
+        def _exec_item(clean: str) -> None:
+            if clean.startswith("/"):
+                try:
+                    if _handle_cli_command(agi, clean, renderer, inp=inp):
+                        return
+                except KeyboardInterrupt:
+                    with renderer._coordinated_write():
+                        renderer.out.write("\n" + renderer._c(_Ansi.YELLOW, "(Task stopped)") + "\n")
+                        renderer.out.flush()
+                    return
+                except Exception as exc:
+                    renderer.render_error(str(exc))
+                    return
+
+            t0 = time.perf_counter()
+            renderer._last_steps.clear()
+            cancel_event.clear()
+            with renderer._coordinated_write():
+                renderer.out.write(f"  {renderer._c(_Ansi.DIM, '● working... (type to queue, !<msg> to steer, Ctrl+C to stop)')}\n")
+                renderer.out.flush()
+            try:
+                resolved_prompt, attached_images = _resolve_at_mentions(
+                    clean,
+                    Path(agi.workspace),
+                    restrict_to_workspace=agi.policy.restrict_to_workspace,
+                )
+                res = agi.chat(
+                    resolved_prompt,
+                    images=attached_images or None,
+                    on_step=renderer.on_step,
+                    cancel_event=cancel_event,
+                    steer_queue=steer_queue,
+                )
+                dt = (time.perf_counter() - t0) * 1000.0
+                if cancel_event.is_set():
+                    with renderer._coordinated_write():
+                        renderer.out.write(f"  {renderer._c(_Ansi.YELLOW, '(Task stopped)')}\n")
+                        renderer.out.flush()
+                else:
+                    renderer.render_response(res.text, elapsed_ms=dt, tool_calls=res.tool_calls_made)
+                    if renderer.auto_suggest:
+                        renderer.render_suggestions(_generate_suggestions(agi))
+            except KeyboardInterrupt:
+                with renderer._coordinated_write():
+                    renderer.out.write("\n" + renderer._c(_Ansi.YELLOW, "(Task stopped)") + "\n")
+                    renderer.out.flush()
+            except Exception as exc:
+                renderer.render_error(str(exc))
+
+        def _worker_loop() -> None:
+            while not stop_worker.is_set():
+                try:
+                    item = task_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if item == "__AGI_EXIT__":
+                    task_queue.task_done()
+                    break
+                busy_flag.set()
+                try:
+                    _exec_item(item)
+                finally:
+                    busy_flag.clear()
+                    task_queue.task_done()
+
+        worker = threading.Thread(target=_worker_loop, daemon=True, name="agi-repl-worker")
+        worker.start()
+
+        try:
+            while True:
+                try:
+                    renderer.render_rule()
+                    p_styled = renderer._c(_Ansi.BOLD + _Ansi.CYAN, "> ")
+                    line = editor.read_line("> ", p_styled)
+                    while line.endswith("\\"):
+                        c_styled = renderer._c(_Ansi.DIM, "  ")
+                        line = line[:-1] + "\n" + editor.read_line("  ", c_styled)
+                except EOFError:
+                    with renderer._coordinated_write():
+                        renderer.out.write("\n")
+                        renderer.out.flush()
+                    break
+                except KeyboardInterrupt:
+                    if busy_flag.is_set():
+                        cancel_event.set()
+                        with renderer._coordinated_write():
+                            renderer.out.write(f"  {renderer._c(_Ansi.YELLOW, '● Stopping current task...')}\n")
+                            renderer.out.flush()
+                    else:
+                        with renderer._coordinated_write():
+                            renderer.out.write(
+                                f"  {renderer._c(_Ansi.DIM, '(Ctrl+D or /exit to quit)')}\n"
+                            )
+                            renderer.out.flush()
+                    continue
+
+                clean = line.strip()
+                if not clean:
+                    continue
+                if clean.lower() in ("exit", "quit", "/exit", "/quit"):
+                    break
+                if clean.lower() == "/queue":
+                    qsize = task_queue.qsize()
+                    renderer.render_response(f"Queued messages: {qsize}")
+                    continue
+                if clean.lower() == "/queue clear":
+                    cleared = 0
+                    while True:
+                        try:
+                            task_queue.get_nowait()
+                            task_queue.task_done()
+                            cleared += 1
+                        except queue.Empty:
+                            break
+                    renderer.render_response(f"Cleared {cleared} queued message(s).")
+                    continue
+                if clean.lower().startswith("/steer ") or (clean.startswith("!") and len(clean) > 1):
+                    steer_msg = clean[7:].strip() if clean.lower().startswith("/steer ") else clean[1:].strip()
+                    if busy_flag.is_set():
+                        steer_queue.put(steer_msg)
+                        with renderer._coordinated_write():
+                            renderer.out.write(
+                                f"  {renderer._c(_Ansi.MAGENTA, '↳')} {renderer._c(_Ansi.DIM, f'Sent to running agent: {steer_msg[:80]}')}\n"
+                            )
+                            renderer.out.flush()
+                    else:
+                        task_queue.put(steer_msg)
+                    continue
+
+                if busy_flag.is_set():
+                    qnum = task_queue.qsize() + 1
+                    with renderer._coordinated_write():
+                        renderer.out.write(
+                            f"  {renderer._c(_Ansi.CYAN, '⏳')} {renderer._c(_Ansi.DIM, f'Queued (#{qnum}): {clean[:80]}')}\n"
+                        )
+                        renderer.out.flush()
+                task_queue.put(clean)
+        finally:
+            renderer._editor = None
+            stop_worker.set()
+            cancel_event.set()
+            task_queue.put("__AGI_EXIT__")
+            worker.join(timeout=1.0)
+            save_history()
+        return 0
 
     try:
         while True:

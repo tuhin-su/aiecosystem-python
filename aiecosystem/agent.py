@@ -588,6 +588,8 @@ class Agent:
         on_step: Callable[[AgentStep], None] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         response_schema: dict[str, Any] | None = None,
+        cancel_event: Any = None,
+        steer_queue: Any = None,
         **chat_params: Any,
     ) -> AgentResult:
         t0 = time.perf_counter()
@@ -616,6 +618,20 @@ class Agent:
             on_event({"type": "run_start", "agent": self.name, "prompt": prompt})
 
         for step_idx in range(1, limit + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                if on_event:
+                    on_event({"type": "cancelled", "step": step_idx})
+                break
+            if steer_queue is not None:
+                while True:
+                    try:
+                        steer_msg = steer_queue.get_nowait()
+                    except Exception:
+                        break
+                    if steer_msg:
+                        messages.append({"role": "user", "content": str(steer_msg)})
+                        if on_event:
+                            on_event({"type": "steer", "step": step_idx, "message": str(steer_msg)})
             if on_event:
                 on_event({"type": "step_start", "step": step_idx})
             call_kwargs: dict[str, Any] = dict(merged_params)
