@@ -44,9 +44,11 @@ class TerminalUI:
         is_tty = hasattr(self.out, "isatty") and self.out.isatty()
         self.color = (not plain) and is_tty and ("NO_COLOR" not in os.environ)
 
-    def _c(self, code: str, text: str) -> str:
+    def _c(self, code: str, text: str, *, for_readline: bool = False) -> str:
         if not self.color:
             return text
+        if for_readline:
+            return f"\001{code}\002{text}\001{_Ansi.RESET}\002"
         return f"{code}{text}{_Ansi.RESET}"
 
     def banner(self, agi: AGIAgent) -> None:
@@ -341,26 +343,102 @@ def _handle_cli_command(agi: AGIAgent, line: str, ui: TerminalUI) -> bool:
     return False
 
 
-def _setup_readline(inp: IO[str]) -> None:
-    if not (hasattr(inp, "isatty") and inp.isatty()):
-        return
+_CLI_COMMANDS = [
+    "/help", "/tools", "/learn", "/graph", "/cron", "/plugin", "/skill", "/hub",
+    "/sessions", "/save", "/resume", "/stream",
+    "/plan", "/rag", "/kg", "/skills", "/distill", "/stats", "/sys", "/clear", "/exit",
+]
+
+_CLI_SUBCOMMANDS: dict[str, list[str]] = {
+    "/skill": ["list", "show", "create", "update", "rm", "fetch"],
+    "/plugin": ["list", "install", "enable", "disable", "rm"],
+    "/hub": ["search", "install"],
+    "/cron": ["list", "tasks", "add", "run", "kill", "pause", "resume", "rm"],
+}
+
+
+def _complete_workspace_paths(text: str, workspace: Path) -> list[str]:
+    try:
+        clean = text.lstrip("@")
+        prefix_at = "@" if text.startswith("@") else ""
+        if "/" in clean:
+            parent_str, _, partial = clean.rpartition("/")
+            search_dir = (workspace / parent_str) if parent_str else workspace
+            dir_prefix = parent_str + "/"
+        else:
+            search_dir = workspace
+            partial = clean
+            dir_prefix = ""
+        if not search_dir.is_dir():
+            return []
+        matches: list[str] = []
+        for entry in sorted(search_dir.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith(".") and not partial.startswith("."):
+                continue
+            if entry.name.startswith(partial):
+                suffix = "/" if entry.is_dir() else ""
+                matches.append(f"{prefix_at}{dir_prefix}{entry.name}{suffix}")
+        return matches[:50]
+    except Exception:
+        return []
+
+
+def _setup_readline(
+    inp: IO[str],
+    *,
+    workspace: Path | None = None,
+    history_path: Path | None = None,
+) -> Any:
+    def _noop() -> None:
+        return None
+
+    if not (inp is sys.stdin and hasattr(inp, "isatty") and inp.isatty()):
+        return _noop
     try:
         import readline
 
-        commands = [
-            "/help", "/tools", "/learn", "/graph", "/cron", "/plugin", "/skill", "/hub",
-            "/sessions", "/save", "/resume", "/stream",
-            "/plan", "/rag", "/kg", "/skills", "/distill", "/stats", "/sys", "/clear", "/exit",
-        ]
+        ws = (workspace or Path.cwd()).resolve()
 
         def _completer(text: str, state: int) -> str | None:
-            matches = [c for c in commands if c.startswith(text)]
+            line = readline.get_line_buffer()
+            begidx = readline.get_begidx()
+            before = line[:begidx].lstrip()
+            if not before:
+                matches = [c for c in _CLI_COMMANDS if c.startswith(text)]
+            else:
+                parts = before.split()
+                if len(parts) == 1 and parts[0].lower() in _CLI_SUBCOMMANDS:
+                    matches = [s for s in _CLI_SUBCOMMANDS[parts[0].lower()] if s.startswith(text)]
+                else:
+                    matches = _complete_workspace_paths(text, ws)
             return matches[state] if state < len(matches) else None
 
+        readline.set_completer_delims(" \t\n")
         readline.set_completer(_completer)
-        readline.parse_and_bind("tab: complete")
+        if "libedit" in (readline.__doc__ or ""):
+            readline.parse_and_bind("bind ^I rl_complete")
+        else:
+            readline.parse_and_bind("tab: complete")
+
+        if history_path is not None:
+            readline.set_history_length(1000)
+            if history_path.is_file():
+                try:
+                    readline.read_history_file(str(history_path))
+                except Exception:
+                    pass
+
+            def _save_history() -> None:
+                try:
+                    history_path.parent.mkdir(parents=True, exist_ok=True)
+                    readline.write_history_file(str(history_path))
+                except Exception:
+                    pass
+
+            return _save_history
+        return _noop
     except Exception:
-        pass
+        return _noop
 
 
 def run_repl(
@@ -371,36 +449,68 @@ def run_repl(
 ) -> int:
     renderer = ui or TerminalUI()
     inp = stdin or sys.stdin
-    _setup_readline(inp)
+    use_readline = (inp is sys.stdin) and hasattr(inp, "isatty") and inp.isatty()
+    history_path = (
+        agi.hub.db_path.parent / "cli_history"
+        if getattr(agi.hub, "db_path", None) is not None
+        else Path.home() / ".aiecosystem_history"
+    )
+    save_history = _setup_readline(
+        inp,
+        workspace=Path(agi.workspace),
+        history_path=history_path,
+    )
     renderer.banner(agi)
 
-    while True:
-        try:
-            if hasattr(inp, "isatty") and inp.isatty():
-                renderer.out.write(renderer._c(_Ansi.BOLD + _Ansi.BLUE, "you> "))
-                renderer.out.flush()
-            line = inp.readline()
-            if not line:
+    try:
+        while True:
+            try:
+                if use_readline:
+                    prompt_str = renderer._c(_Ansi.BOLD + _Ansi.BLUE, "you> ", for_readline=True)
+                    line = input(prompt_str)
+                    while line.endswith("\\"):
+                        cont_prompt = renderer._c(_Ansi.DIM, "...  ", for_readline=True)
+                        line = line[:-1] + "\n" + input(cont_prompt)
+                else:
+                    if hasattr(inp, "isatty") and inp.isatty():
+                        renderer.out.write(renderer._c(_Ansi.BOLD + _Ansi.BLUE, "you> "))
+                        renderer.out.flush()
+                    raw_line = inp.readline()
+                    if not raw_line:
+                        break
+                    line = raw_line
+            except EOFError:
+                if use_readline:
+                    renderer.out.write("\n")
+                    renderer.out.flush()
                 break
-        except (EOFError, KeyboardInterrupt):
-            renderer.out.write("\n")
-            break
+            except KeyboardInterrupt:
+                if use_readline:
+                    renderer.out.write(
+                        "\n" + renderer._c(_Ansi.DIM, "(Interrupted — press Ctrl+D or type /exit to quit)") + "\n"
+                    )
+                    renderer.out.flush()
+                    continue
+                renderer.out.write("\n")
+                break
 
-        clean = line.strip()
-        if not clean:
-            continue
-        if clean.lower() in ("exit", "quit", "/exit", "/quit"):
-            break
-        if clean.startswith("/") and _handle_cli_command(agi, clean, renderer):
-            continue
+            clean = line.strip()
+            if not clean:
+                continue
+            if clean.lower() in ("exit", "quit", "/exit", "/quit"):
+                break
+            if clean.startswith("/") and _handle_cli_command(agi, clean, renderer):
+                continue
 
-        t0 = time.perf_counter()
-        try:
-            res = agi.chat(clean, on_step=renderer.on_step)
-            dt = (time.perf_counter() - t0) * 1000.0
-            renderer.render_response(res.text, elapsed_ms=dt, tool_calls=res.tool_calls_made)
-        except Exception as exc:
-            renderer.render_error(str(exc))
+            t0 = time.perf_counter()
+            try:
+                res = agi.chat(clean, on_step=renderer.on_step)
+                dt = (time.perf_counter() - t0) * 1000.0
+                renderer.render_response(res.text, elapsed_ms=dt, tool_calls=res.tool_calls_made)
+            except Exception as exc:
+                renderer.render_error(str(exc))
+    finally:
+        save_history()
     return 0
 
 

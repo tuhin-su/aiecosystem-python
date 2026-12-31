@@ -1175,6 +1175,68 @@ capabilities = ["ocr", "vision"]
             )
             self.assertEqual(cat.suggest("loras", model="qwen3_vl_8b_thinking")["loras"], [])
 
+    def test_unix_transport_waits_for_slow_first_byte_when_timeout_none(self) -> None:
+        from unittest import mock
+        from aiecosystem.unix_transport import UnixBrainTransport
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sock_path = root / "slow.sock"
+            srv = _UnixMockServer(sock_path)
+            try:
+                transport = UnixBrainTransport(sock_path=sock_path, timeout=None)
+
+                real_socket_cls = socket.socket
+
+                class _SlowFirstRecvSocket:
+                    def __init__(self, inner: socket.socket) -> None:
+                        self._inner = inner
+                        self._recv_calls = 0
+
+                    def __enter__(self) -> "_SlowFirstRecvSocket":
+                        self._inner.__enter__()
+                        return self
+
+                    def __exit__(self, *args: object) -> None:
+                        self._inner.__exit__(*args)
+
+                    def settimeout(self, val: float | None) -> None:
+                        self._inner.settimeout(val)
+
+                    def connect(self, addr: str) -> None:
+                        self._inner.connect(addr)
+
+                    def sendall(self, data: bytes) -> None:
+                        self._inner.sendall(data)
+
+                    def recv(self, bufsize: int) -> bytes:
+                        self._recv_calls += 1
+                        if self._recv_calls == 1:
+                            raise TimeoutError("timed out")
+                        return self._inner.recv(bufsize)
+
+                    def __getattr__(self, name: str) -> object:
+                        return getattr(self._inner, name)
+
+                def _factory(*args: object, **kwargs: object) -> _SlowFirstRecvSocket | socket.socket:
+                    s = real_socket_cls(*args, **kwargs)  # type: ignore[arg-type]
+                    if threading.current_thread() is threading.main_thread():
+                        return _SlowFirstRecvSocket(s)
+                    return s
+
+                with mock.patch("aiecosystem.unix_transport.socket.socket", side_effect=_factory):
+                    resp = transport.request("ps")
+                self.assertTrue(resp["ok"])
+
+                # Explicit finite timeout raises a read-timeout error rather than a connection error.
+                finite = UnixBrainTransport(sock_path=sock_path, timeout=0.05)
+                with mock.patch("aiecosystem.unix_transport.socket.socket", side_effect=_factory):
+                    with self.assertRaises(AIEcosystemError) as ctx:
+                        finite.request("ps")
+                self.assertIn("Timed out waiting for 'ps' response", str(ctx.exception))
+            finally:
+                srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

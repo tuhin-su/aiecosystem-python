@@ -633,6 +633,22 @@ class TestFrameworkExtensions(unittest.TestCase):
             self.assertIn("GraphMap:", rendered)
             self.assertIn("ECHO", rendered)
 
+            # 3. Readline prompt ANSI wrapping & workspace path completion helpers
+            from aiecosystem.cli import _complete_workspace_paths, TerminalUI, _Ansi
+
+            (ws / "subdir").mkdir()
+            (ws / "subdir" / "app.py").write_text("print(1)", encoding="utf-8")
+            self.assertEqual(_complete_workspace_paths("dem", ws), ["demo.txt"])
+            self.assertEqual(_complete_workspace_paths("sub", ws), ["subdir/"])
+            self.assertEqual(_complete_workspace_paths("@subdir/", ws), ["@subdir/app.py"])
+
+            color_ui = TerminalUI(out=io.StringIO(), plain=False)
+            color_ui.color = True
+            rl_prompt = color_ui._c(_Ansi.BLUE, "you> ", for_readline=True)
+            self.assertTrue(rl_prompt.startswith("\001"))
+            self.assertIn("\002you> \001", rl_prompt)
+            self.assertTrue(rl_prompt.endswith("\002"))
+
     def test_cron_manager_scheduler_tasks_kill_and_cli(self) -> None:
         import io
         from datetime import datetime

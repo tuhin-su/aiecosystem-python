@@ -159,34 +159,28 @@ class UnixBrainTransport:
                 sock.connect(str(self.sock_path))
                 sock.sendall(raw_line)
                 sock.settimeout(2.0 if self.timeout is None else self.timeout)
-                first = sock.recv(65536)
-                if not first:
-                    line_bytes = b""
-                else:
-                    nl = first.find(b"\n")
+                buf = bytearray()
+                while True:
+                    try:
+                        chunk = sock.recv(65536)
+                    except TimeoutError as exc:
+                        if self.timeout is None:
+                            if self.is_running():
+                                continue
+                            raise AIEcosystemError(
+                                f"aieco-brain stopped while waiting for '{action}' on {self.sock_path}"
+                            ) from exc
+                        raise AIEcosystemError(
+                            f"Timed out waiting for '{action}' response from {self.sock_path}"
+                        ) from exc
+                    if not chunk:
+                        break
+                    nl = chunk.find(b"\n")
                     if nl != -1:
-                        line_bytes = first[:nl]
-                    else:
-                        buf = bytearray(first)
-                        while True:
-                            try:
-                                chunk = sock.recv(65536)
-                            except TimeoutError:
-                                if self.timeout is None:
-                                    if self.is_running():
-                                        continue
-                                    raise AIEcosystemError(
-                                        f"aieco-brain stopped while waiting for '{action}' on {self.sock_path}"
-                                    )
-                                raise
-                            if not chunk:
-                                break
-                            nl = chunk.find(b"\n")
-                            if nl != -1:
-                                buf.extend(chunk[:nl])
-                                break
-                            buf.extend(chunk)
-                        line_bytes = bytes(buf)
+                        buf.extend(chunk[:nl])
+                        break
+                    buf.extend(chunk)
+                line_bytes = bytes(buf)
         except AIEcosystemError:
             raise
         except OSError as exc:
