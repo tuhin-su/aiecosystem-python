@@ -282,6 +282,9 @@ class Agent:
         lab: Any = None,
         policy: Any = None,
         hooks: Any = None,
+        lazy_tools: bool = False,
+        core_tools: list[str] | tuple[str, ...] | None = None,
+        recent_tools_limit: int = 5,
         **default_chat_params: Any,
     ) -> None:
         self.brain = brain
@@ -300,6 +303,11 @@ class Agent:
         self.container = container
         self.mcp_clients = list(mcp_clients or [])
         self.lab = lab
+        self.lazy_tools = lazy_tools
+        self.core_tools = tuple(core_tools or ())
+        self.recent_tools_limit = max(0, recent_tools_limit)
+        self._recent_tool_names: list[str] = []
+        self._discovered_tool_names: list[str] = []
         self.default_chat_params = dict(default_chat_params)
         self._bind_builtin_tools(enable_multimodal_tools)
 
@@ -377,6 +385,73 @@ class Agent:
                     if self.tools.get(t.name) is None:
                         self.tools.register(t)
 
+        if self.lazy_tools and len(self.tools) > 0 and self.tools.get("search_tools") is None:
+            agent_ref = self
+
+            @tool(
+                name="search_tools",
+                description="Search available tools by keyword and activate matching tools for use.",
+            )
+            def search_tools(query: str = "", limit: int = 8) -> list[dict[str, str]]:
+                tokens = [tok for tok in query.lower().replace("_", " ").split() if tok and tok not in ("*", "all")]
+                scored: list[tuple[int, Tool]] = []
+                for t in agent_ref.tools.list():
+                    if t.name == "search_tools":
+                        continue
+                    hay = f"{t.name.replace('_', ' ')} {t.description}".lower()
+                    if not tokens:
+                        scored.append((1, t))
+                    else:
+                        score = sum(2 if tok in t.name.lower() else (1 if tok in hay else 0) for tok in tokens)
+                        if score > 0:
+                            scored.append((score, t))
+                scored.sort(key=lambda item: (-item[0], item[1].name))
+                picked = [t for _, t in scored[: max(1, min(limit, 20))]]
+                for t in picked:
+                    if t.name not in agent_ref._discovered_tool_names:
+                        agent_ref._discovered_tool_names.append(t.name)
+                return [{"name": t.name, "description": t.description[:120]} for t in picked]
+
+            self.tools.register(search_tools)
+
+    def _active_tool_schemas(self) -> list[dict[str, Any]] | None:
+        if len(self.tools) == 0:
+            return None
+        if not self.lazy_tools:
+            return self.tools.schemas()
+        active_names: list[str] = []
+        seen: set[str] = set()
+        candidates = [
+            "search_tools",
+            *self.core_tools,
+            *self._recent_tool_names[-self.recent_tools_limit :],
+            *self._discovered_tool_names,
+        ]
+        for name in candidates:
+            if name in seen:
+                continue
+            t = self.tools.get(name)
+            if t is not None:
+                seen.add(name)
+                active_names.append(name)
+        if not active_names:
+            return self.tools.schemas()
+        return [self.tools.get(n).to_openai_schema() for n in active_names]  # type: ignore[union-attr]
+
+    def _record_recent_tools(self, tool_calls: list[dict[str, Any]]) -> None:
+        if not self.lazy_tools or self.recent_tools_limit <= 0:
+            return
+        for tc in tool_calls:
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or "").strip()
+            if not name or name == "search_tools":
+                continue
+            if name in self._recent_tool_names:
+                self._recent_tool_names.remove(name)
+            self._recent_tool_names.append(name)
+        if len(self._recent_tool_names) > self.recent_tools_limit:
+            self._recent_tool_names = self._recent_tool_names[-self.recent_tools_limit :]
+
     def _build_system_prompt(self, user_prompt: str) -> str:
         parts = [self.system]
         if self.skills is not None and len(self.skills) > 0:
@@ -412,7 +487,7 @@ class Agent:
             messages.extend(self.memory.history)
         messages.append({"role": "user", "content": prompt})
 
-        tool_schemas = self.tools.schemas() if len(self.tools) > 0 else None
+        self._discovered_tool_names.clear()
         limit = max_steps if max_steps is not None else self.max_steps
         steps: list[AgentStep] = []
         total_calls = 0
@@ -421,6 +496,7 @@ class Agent:
 
         for step_idx in range(1, limit + 1):
             call_kwargs: dict[str, Any] = dict(merged_params)
+            tool_schemas = self._active_tool_schemas()
             if tool_schemas:
                 call_kwargs["tools"] = tool_schemas
             if step_idx == 1 and images:
@@ -462,6 +538,7 @@ class Agent:
                 res.tool_calls,
                 parallel=self.parallel_tool_calls,
             )
+            self._record_recent_tools(res.tool_calls)
             total_calls += len(res.tool_calls)
             messages.extend(tool_msgs)
             step = AgentStep(

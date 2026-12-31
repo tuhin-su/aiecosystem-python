@@ -524,12 +524,24 @@ class SystemToolkit:
         root = self._safe_path(path)
         rx = re.compile(pattern)
         matches: list[dict[str, Any]] = []
-        for fpath in sorted(root.rglob("*")):
-            if not fpath.is_file() or fpath.stat().st_size > 1_000_000:
-                continue
-            if any(part.startswith(".") or part == "__pycache__" for part in fpath.parts):
-                continue
+        skip_dirs = {"__pycache__", "node_modules", "target", "venv", ".venv", "dist", "build"}
+
+        if root.is_file():
+            files_iter: list[Path] = [root]
+        else:
+            files_iter = []
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(
+                    d for d in dirnames if not d.startswith(".") and d not in skip_dirs
+                )
+                for fname in sorted(filenames):
+                    if not fname.startswith("."):
+                        files_iter.append(Path(dirpath) / fname)
+
+        for fpath in files_iter:
             try:
+                if not fpath.is_file() or fpath.stat().st_size > 1_000_000:
+                    continue
                 for lineno, line in enumerate(fpath.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
                     if rx.search(line):
                         matches.append({"file": str(fpath), "line": lineno, "text": line.strip()[:200]})

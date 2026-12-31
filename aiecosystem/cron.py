@@ -386,6 +386,7 @@ class CronManager:
         fn: Callable[..., Any] | None = None,
         job_id: str | None = None,
         metadata: dict[str, Any] | None = None,
+        on_complete: Callable[[RunningTask], None] | None = None,
     ) -> RunningTask:
         if command is None and fn is None:
             raise AIEcosystemError("start_task requires either command or fn")
@@ -403,7 +404,7 @@ class CronManager:
 
         if command is not None:
             proc = subprocess.Popen(
-                ["bash", "-lc", command],
+                ["bash", "-c", command],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -423,6 +424,8 @@ class CronManager:
                     if task.status != "killed":
                         task.status = "completed" if proc.returncode == 0 else "failed"
                     self._procs.pop(task.id, None)
+                if on_complete is not None:
+                    on_complete(task)
 
             threading.Thread(target=_wait_proc, daemon=True).start()
         else:
@@ -498,7 +501,20 @@ class CronManager:
             self._save_job(job)
 
         if job.kind == "command" and job.command:
-            t = self.start_task(job.name, command=job.command, job_id=job.id, metadata=job.metadata)
+            def _on_cmd_done(done_task: RunningTask) -> None:
+                with self._lock:
+                    job.last_status = done_task.status
+                    job.last_output = (done_task.stdout or "")[:2000]
+                    job.last_error = (done_task.stderr or None) if done_task.returncode != 0 else None
+                    self._save_job(job)
+
+            t = self.start_task(
+                job.name,
+                command=job.command,
+                job_id=job.id,
+                metadata=job.metadata,
+                on_complete=_on_cmd_done,
+            )
             return t
 
         def _exec_job() -> str:

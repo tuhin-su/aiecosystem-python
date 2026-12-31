@@ -591,6 +591,19 @@ class TestFrameworkExtensions(unittest.TestCase):
             r_sub = agi.chat('USE_TOOL:spawn_subagent {"role": "reviewer", "task": "Review hello.py"}')
             self.assertIn("ECHO", r_sub.text)
 
+            # Lazy tools: only search_tools + core_tools + recent tools are sent, not all 55+
+            initial_tools = agi.agent._active_tool_schemas()
+            self.assertIsNotNone(initial_tools)
+            initial_names = [t["function"]["name"] for t in initial_tools]  # type: ignore[index]
+            self.assertEqual(initial_names[0], "search_tools")
+            self.assertLess(len(initial_names), 10)
+            self.assertIn("spawn_subagent", agi.agent._recent_tool_names)
+
+            # search_tools discovers and activates matching tools on demand
+            agi.chat('USE_TOOL:search_tools {"query": "screenshot"}')
+            after_search = [t["function"]["name"] for t in (agi.agent._active_tool_schemas() or [])]
+            self.assertIn("take_screenshot", after_search)
+
             g_res = agi.plan_and_execute("Audit workspace").compile().invoke({"input": "Audit workspace"})
             self.assertIn("ECHO", g_res.state["output"])
 
@@ -634,7 +647,10 @@ class TestFrameworkExtensions(unittest.TestCase):
             self.assertIn("ECHO", rendered)
 
             # 3. Readline prompt ANSI wrapping & workspace path completion helpers
-            from aiecosystem.cli import _complete_workspace_paths, TerminalUI, _Ansi
+            from aiecosystem.cli import _complete_workspace_paths, TerminalUI, _Ansi, build_parser
+
+            self.assertTrue(build_parser().parse_args([]).auto_start)
+            self.assertFalse(build_parser().parse_args(["--no-auto-start"]).auto_start)
 
             (ws / "subdir").mkdir()
             (ws / "subdir" / "app.py").write_text("print(1)", encoding="utf-8")
@@ -648,6 +664,79 @@ class TestFrameworkExtensions(unittest.TestCase):
             self.assertTrue(rl_prompt.startswith("\001"))
             self.assertIn("\002you> \001", rl_prompt)
             self.assertTrue(rl_prompt.endswith("\002"))
+
+            # 4. Ctrl+C (KeyboardInterrupt) stops current task without exiting; EOF exits cleanly
+            orig_chat = mock_brain.chat
+            calls = {"n": 0}
+
+            def _interrupt_once(*args: Any, **kwargs: Any) -> Any:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise KeyboardInterrupt()
+                return orig_chat(*args, **kwargs)
+
+            mock_brain.chat = _interrupt_once  # type: ignore[method-assign]
+            try:
+                fake_in2 = io.StringIO("first\nafter cancel\n")
+                fake_out2 = io.StringIO()
+                rc3 = cli_main(
+                    ["--workspace", str(ws), "--lab-dir", str(lab_dir), "--plain", "-i"],
+                    brain=mock_brain,
+                    stdin=fake_in2,
+                    stdout=fake_out2,
+                )
+                self.assertEqual(rc3, 0)
+                out2 = fake_out2.getvalue()
+                self.assertIn("(Task stopped)", out2)
+                self.assertIn("after cancel", out2)
+            finally:
+                mock_brain.chat = orig_chat  # type: ignore[method-assign]
+
+            # 5. /suggestion (n+n) & /suggestion <n> & /suggestion on|off
+            fake_in3 = io.StringIO("/suggestion on\nHello\n/suggestion\n/suggestion 1\n/suggestion off\n/exit\n")
+            fake_out3 = io.StringIO()
+            rc4 = cli_main(
+                ["--workspace", str(ws), "--lab-dir", str(lab_dir), "--plain", "-i"],
+                brain=mock_brain,
+                stdin=fake_in3,
+                stdout=fake_out3,
+            )
+            self.assertEqual(rc4, 0)
+            out3 = fake_out3.getvalue()
+            self.assertIn("Auto next-step suggestions enabled.", out3)
+            self.assertIn("Suggestions:", out3)
+            self.assertIn("[1]", out3)
+            self.assertIn("Running suggestion [1]:", out3)
+            self.assertIn("Auto next-step suggestions disabled.", out3)
+
+            # 6. agy-parity commands (/status, /model, /compact, /goal, /policy, /1) & @file/@image
+            (ws / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            from aiecosystem.cli import _resolve_at_mentions
+
+            resolved_txt, imgs = _resolve_at_mentions("Check @demo.txt and @pic.png", ws)
+            self.assertIn('<attached_file path="demo.txt">', resolved_txt)
+            self.assertIn("hello cli", resolved_txt)
+            self.assertEqual([p.name for p in imgs], ["pic.png"])
+
+            self.assertEqual(build_parser().parse_args(["--image", "a.png"]).image, ["a.png"])
+
+            fake_in4 = io.StringIO(
+                "/status\n/model fast_4b\n/policy ask run_shell\n/policy\n/goal Verify demo\n/compact\n/suggestion\n/1\n/exit\n"
+            )
+            fake_out4 = io.StringIO()
+            rc5 = cli_main(
+                ["--workspace", str(ws), "--lab-dir", str(lab_dir), "--plain", "-i"],
+                brain=mock_brain,
+                stdin=fake_in4,
+                stdout=fake_out4,
+            )
+            self.assertEqual(rc5, 0)
+            out4 = fake_out4.getvalue()
+            self.assertIn("Model       :", out4)
+            self.assertIn("Switched model to 'fast_4b'.", out4)
+            self.assertIn("Policy updated: run_shell -> ask", out4)
+            self.assertIn("Compacted", out4)
+            self.assertIn("Running suggestion [1]:", out4)
 
     def test_cron_manager_scheduler_tasks_kill_and_cli(self) -> None:
         import io
@@ -680,7 +769,10 @@ class TestFrameworkExtensions(unittest.TestCase):
             # Tick due job
             launched = cm2.tick(now=(job.next_run_at or 0.0) + 1.0)
             self.assertEqual(len(launched), 1)
-            time.sleep(0.15)
+            deadline = time.monotonic() + 2.0
+            while launched[0].status == "running" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(launched[0].status, "completed")
             self.assertIn("tick_ok", launched[0].stdout)
 
             # Start long-running task & kill it cleanly

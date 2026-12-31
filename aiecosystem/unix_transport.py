@@ -216,17 +216,22 @@ class UnixBrainTransport:
                 sock.connect(str(self.sock_path))
                 sock.sendall(raw_line)
                 sock.settimeout(stream_timeout)
-                with sock.makefile("r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            yield json.loads(line)
-                        except json.JSONDecodeError as exc:
-                            raise AIEcosystemError(
-                                f"Invalid JSON stream frame from {self.sock_path} for '{action}': {exc}"
-                            ) from exc
+                try:
+                    with sock.makefile("r", encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                yield json.loads(line)
+                            except json.JSONDecodeError as exc:
+                                raise AIEcosystemError(
+                                    f"Invalid JSON stream frame from {self.sock_path} for '{action}': {exc}"
+                                ) from exc
+                except TimeoutError as exc:
+                    raise AIEcosystemError(
+                        f"Timed out waiting for '{action}' stream from {self.sock_path}"
+                    ) from exc
         except AIEcosystemError:
             raise
         except OSError as exc:

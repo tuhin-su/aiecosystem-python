@@ -106,9 +106,8 @@ class AGIAgent:
         tools.append(spawn_subagent)
 
         prompt = system_prompt or (
-            "You are AIEcosystem AGI, an autonomous local coding, research, and system agent. "
-            "Use your workspace coding tools, system automation tools, RAG, Knowledge Graph, "
-            "Skills, Container, and MCP tools to solve tasks accurately and verify your work."
+            "You are AIEcosystem AGI, a fast local coding and system assistant. "
+            "Answer directly when no tool is needed. If you need a tool not in your active list, call search_tools."
         )
         self.agent = Agent(
             brain,
@@ -127,6 +126,9 @@ class AGIAgent:
             lab=self.hub,
             policy=self.policy,
             hooks=self.hooks,
+            lazy_tools=True,
+            core_tools=("read_file", "write_file", "edit_file", "list_dir", "search_code", "run_shell"),
+            recent_tools_limit=5,
             **chat_params,
         )
         self.lab.register_agent(self.agent)
@@ -227,9 +229,20 @@ class AGIAgent:
         return self.agent.run(message, images=images, on_step=on_step, **chat_params)
 
     def stream(self, message: str, **chat_params: Any) -> Iterator[str]:
-        """Stream a direct chat response using the AGI system prompt and RAG/KG context."""
+        """Stream a direct chat response using the AGI system prompt, memory, and RAG/KG context."""
         sys_prompt = self.agent._build_system_prompt(message)
-        return self.brain.stream(message, model=self.agent.model, system=sys_prompt, **chat_params)
+        messages: list[dict[str, Any]] = []
+        if self.agent.memory.history:
+            messages.extend(self.agent.memory.history)
+        messages.append({"role": "user", "content": message})
+
+        chunks: list[str] = []
+        for chunk in self.brain.stream(messages, model=self.agent.model, system=sys_prompt, **chat_params):
+            chunks.append(chunk)
+            yield chunk
+        full_text = "".join(chunks)
+        self.agent.memory.add("user", message)
+        self.agent.memory.add("assistant", full_text)
 
     def plan_and_execute(self, goal: str) -> GraphMap:
         """Build an Artex GraphMap: plan -> execute -> distill_skill."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, IO
@@ -43,6 +44,8 @@ class TerminalUI:
         self.out = out or sys.stdout
         is_tty = hasattr(self.out, "isatty") and self.out.isatty()
         self.color = (not plain) and is_tty and ("NO_COLOR" not in os.environ)
+        self.auto_suggest: bool = False
+        self._last_suggestions: list[str] = []
 
     def _c(self, code: str, text: str, *, for_readline: bool = False) -> str:
         if not self.color:
@@ -129,6 +132,112 @@ class TerminalUI:
         self.out.write(f"{self._c(_Ansi.RED + _Ansi.BOLD, 'error:')} {msg}\n")
         self.out.flush()
 
+    def render_suggestions(self, suggestions: list[str]) -> None:
+        self._last_suggestions = list(suggestions)
+        if not suggestions:
+            self.out.write(self._c(_Ansi.DIM, "No suggestions available.") + "\n\n")
+            self.out.flush()
+            return
+        self.out.write(self._c(_Ansi.MAGENTA + _Ansi.BOLD, "Suggestions:") + "\n")
+        for idx, item in enumerate(suggestions, start=1):
+            self.out.write(f"  {self._c(_Ansi.CYAN, f'[{idx}]')} {item}\n")
+        self.out.write(
+            self._c(_Ansi.DIM, "Tip: run /suggestion <n> to execute, or /suggestion on|off for auto.") + "\n\n"
+        )
+        self.out.flush()
+
+
+def _parse_suggestions(raw: str, limit: int = 4) -> list[str]:
+    import re
+
+    items: list[str] = []
+    for line in raw.splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        clean = re.sub(r"^(?:\d+[.)]\s*|[-*•]\s*|\[\d+\]\s*)", "", clean).strip()
+        if clean:
+            items.append(clean)
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _generate_suggestions(agi: AGIAgent, topic: str = "", count: int = 3) -> list[str]:
+    recent = agi.agent.memory.history[-4:] if agi.agent.memory.history else []
+    ctx_lines = [f"{m.get('role', 'user')}: {str(m.get('content', ''))[:160]}" for m in recent]
+    ctx = "\n".join(ctx_lines)
+    focus = f"Focus: {topic}\n" if topic else ""
+    prompt = (
+        f"{focus}"
+        f"{'Recent context:\n' + ctx + '\n' if ctx else ''}"
+        f"Give {count} short, actionable next-step prompts the user could run next (one per line, numbered 1..{count})."
+    )
+    res = agi.brain.chat(
+        prompt,
+        model=agi.agent.model,
+        system="Output only a concise numbered list of next-step user prompts.",
+    )
+    parsed = _parse_suggestions(res.text, limit=count)
+    return parsed or ([res.text.strip()] if res.text.strip() else [])
+
+
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+
+
+def _resolve_at_mentions(text: str, workspace: Path) -> tuple[str, list[Path]]:
+    """Attach @file text snippets and @image paths found inside workspace."""
+    import re
+
+    ws = workspace.resolve()
+    images: list[Path] = []
+    attached_blocks: list[str] = []
+    seen: set[Path] = set()
+
+    for m in re.finditer(r"(?<!\S)@([^\s,;'\"]+)", text):
+        rel = m.group(1).rstrip(".,:;")
+        if not rel:
+            continue
+        candidate = (ws / rel).resolve()
+        try:
+            candidate.relative_to(ws)
+        except ValueError:
+            continue
+        if not candidate.is_file() or candidate in seen:
+            continue
+        seen.add(candidate)
+        if candidate.suffix.lower() in _IMAGE_EXTS:
+            images.append(candidate)
+        elif len(attached_blocks) < 3 and candidate.stat().st_size <= 16_384:
+            try:
+                content = candidate.read_text(encoding="utf-8", errors="replace")[:8192]
+                attached_blocks.append(f'<attached_file path="{rel}">\n{content}\n</attached_file>')
+            except Exception:
+                pass
+
+    if not attached_blocks:
+        return text, images
+    return text + "\n\n" + "\n\n".join(attached_blocks), images
+
+
+def _run_suggestion_index(agi: AGIAgent, num_str: str, ui: TerminalUI) -> bool:
+    idx = int(num_str) - 1
+    if not (0 <= idx < len(ui._last_suggestions)):
+        ui.render_error(
+            f"Suggestion #{num_str} not found. Run /suggestion first to generate suggestions."
+        )
+        return True
+    chosen = ui._last_suggestions[idx]
+    ui.out.write(ui._c(_Ansi.DIM, f"▶ Running suggestion [{num_str}]: {chosen}") + "\n")
+    ui.out.flush()
+    t0 = time.perf_counter()
+    res = agi.chat(chosen, on_step=ui.on_step)
+    dt = (time.perf_counter() - t0) * 1000.0
+    ui.render_response(res.text, elapsed_ms=dt, tool_calls=res.tool_calls_made)
+    if ui.auto_suggest:
+        ui.render_suggestions(_generate_suggestions(agi))
+    return True
+
 
 def _handle_cli_command(agi: AGIAgent, line: str, ui: TerminalUI) -> bool:
     """Handle CLI-extended slash commands. Returns True if handled."""
@@ -136,9 +245,110 @@ def _handle_cli_command(agi: AGIAgent, line: str, ui: TerminalUI) -> bool:
     cmd_low = cmd.lower()
     arg = arg.strip()
 
+    if cmd_low.startswith("/") and cmd_low[1:].isdigit():
+        return _run_suggestion_index(agi, cmd_low[1:], ui)
+
     if cmd_low == "/tools":
         names = [t.name for t in agi.agent.tools.list()]
         ui.render_response("Active tools (" + str(len(names)) + "):\n  " + ", ".join(names))
+        return True
+    if cmd_low in ("/status", "/context"):
+        active_schemas = agi.agent._active_tool_schemas() or []
+        total_tools = len(agi.agent.tools)
+        hist_len = len(agi.agent.memory.history)
+        model_label = agi.agent.model or "(brain default)"
+        ui.render_response(
+            f"Workspace   : {agi.workspace}\n"
+            f"Model       : {model_label}\n"
+            f"Session     : {agi.session_id} ({hist_len} messages)\n"
+            f"Tools       : {len(active_schemas)} active / {total_tools} total (lazy={agi.agent.lazy_tools})\n"
+            f"Auto-suggest: {'on' if ui.auto_suggest else 'off'}\n"
+            f"Sandbox     : {'restricted' if agi.policy.restrict_to_workspace else 'unrestricted'}"
+        )
+        return True
+    if cmd_low == "/model":
+        if not arg:
+            current = agi.agent.model or "(brain default)"
+            extra = ""
+            try:
+                models = agi.brain.models()
+                if models:
+                    extra = "\nAvailable: " + ", ".join(str(m.get("id") or m) for m in models[:12])
+            except Exception:
+                pass
+            ui.render_response(f"Current model: {current}{extra}")
+            return True
+        agi.agent.model = arg
+        ui.render_response(f"Switched model to '{arg}'.")
+        return True
+    if cmd_low == "/compact":
+        hist = agi.agent.memory.history
+        if not hist:
+            ui.render_response("Memory is already empty.")
+            return True
+        transcript = "\n".join(
+            f"{m.get('role', 'user')}: {str(m.get('content', ''))[:300]}" for m in hist
+        )
+        res = agi.brain.chat(
+            f"Summarize the key facts, decisions, and state from this conversation concisely:\n\n{transcript}",
+            model=agi.agent.model,
+            system="Produce a concise bullet summary preserving important technical facts.",
+        )
+        agi.agent.memory.clear()
+        agi.agent.memory.add("assistant", f"[Compacted context]\n{res.text.strip()}")
+        ui.render_response(f"Compacted {len(hist)} messages into summary.")
+        return True
+    if cmd_low == "/goal":
+        if not arg:
+            ui.render_error("Usage: /goal <objective>")
+            return True
+        t0 = time.perf_counter()
+        res = agi.chat(
+            f"Achieve this goal thoroughly and verify your work before finishing:\n{arg}",
+            max_steps=24,
+            on_step=ui.on_step,
+        )
+        dt = (time.perf_counter() - t0) * 1000.0
+        ui.render_response(res.text, elapsed_ms=dt, tool_calls=res.tool_calls_made)
+        return True
+    if cmd_low == "/diff":
+        import subprocess
+
+        st = subprocess.run(
+            ["git", "status", "-s"],
+            cwd=str(agi.workspace),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        df = subprocess.run(
+            ["git", "diff", "--stat"],
+            cwd=str(agi.workspace),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if st.returncode != 0:
+            ui.render_error(st.stderr.strip() or "Not a git repository.")
+            return True
+        out_txt = (st.stdout.strip() or "(clean working tree)")
+        if df.stdout.strip():
+            out_txt += "\n\n" + df.stdout.strip()
+        ui.render_response(out_txt)
+        return True
+    if cmd_low == "/policy":
+        parts = arg.split()
+        if not parts:
+            rules = getattr(agi.policy, "rules", {})
+            lines = [f"  {k}: {v}" for k, v in sorted(rules.items())] if rules else ["  (default allow)"]
+            ui.render_response("Tool policy rules:\n" + "\n".join(lines))
+            return True
+        if len(parts) == 2 and parts[0].lower() in ("allow", "ask", "deny"):
+            mode, tname = parts[0].lower(), parts[1]
+            agi.policy.set_rule(tname, mode)
+            ui.render_response(f"Policy updated: {tname} -> {mode}")
+            return True
+        ui.render_error("Usage: /policy [allow|ask|deny <tool_name>]")
         return True
     if cmd_low == "/learn":
         if not arg:
@@ -322,6 +532,20 @@ def _handle_cli_command(agi: AGIAgent, line: str, ui: TerminalUI) -> bool:
         else:
             ui.render_error("Usage: /skill [list|show <name>|create <name> <desc> :: <inst>|update <name> <inst>|rm <name>|fetch <url|owner/repo>]")
         return True
+    if cmd_low in ("/suggestion", "/suggestions", "/suggest"):
+        low_arg = arg.lower()
+        if low_arg == "on":
+            ui.auto_suggest = True
+            ui.render_response("Auto next-step suggestions enabled.")
+            return True
+        if low_arg == "off":
+            ui.auto_suggest = False
+            ui.render_response("Auto next-step suggestions disabled.")
+            return True
+        if arg.isdigit():
+            return _run_suggestion_index(agi, arg, ui)
+        ui.render_suggestions(_generate_suggestions(agi, topic=arg))
+        return True
     if cmd_low == "/help":
         base = agi.chat("/help").text
         extra = (
@@ -336,6 +560,13 @@ def _handle_cli_command(agi: AGIAgent, line: str, ui: TerminalUI) -> bool:
             "  /save [id]        - Save current chat session\n"
             "  /resume <id>      - Resume a saved chat session\n"
             "  /stream <prompt>  - Stream response tokens live\n"
+            "  /suggestion [n|on|off] - Next-step suggestions (n+n) & /1../3 quick run\n"
+            "  /goal <objective> - Autonomous multi-step goal execution\n"
+            "  /compact          - Summarize memory to free context window\n"
+            "  /model [id]       - Show or switch active model\n"
+            "  /status           - Show workspace, model, tools & session info\n"
+            "  /diff             - Show workspace git status & diff summary\n"
+            "  /policy [mode tool] - View or set tool permissions (allow|ask|deny)\n"
             "  /exit             - Quit terminal UI"
         )
         ui.render_response(base + extra)
@@ -344,8 +575,9 @@ def _handle_cli_command(agi: AGIAgent, line: str, ui: TerminalUI) -> bool:
 
 
 _CLI_COMMANDS = [
-    "/help", "/tools", "/learn", "/graph", "/cron", "/plugin", "/skill", "/hub",
-    "/sessions", "/save", "/resume", "/stream",
+    "/help", "/tools", "/status", "/context", "/model", "/compact", "/goal", "/diff", "/policy",
+    "/learn", "/graph", "/cron", "/plugin", "/skill", "/hub",
+    "/sessions", "/save", "/resume", "/stream", "/suggestion", "/suggest",
     "/plan", "/rag", "/kg", "/skills", "/distill", "/stats", "/sys", "/clear", "/exit",
 ]
 
@@ -354,6 +586,9 @@ _CLI_SUBCOMMANDS: dict[str, list[str]] = {
     "/plugin": ["list", "install", "enable", "disable", "rm"],
     "/hub": ["search", "install"],
     "/cron": ["list", "tasks", "add", "run", "kill", "pause", "resume", "rm"],
+    "/suggestion": ["on", "off", "1", "2", "3"],
+    "/suggest": ["on", "off", "1", "2", "3"],
+    "/policy": ["allow", "ask", "deny"],
 }
 
 
@@ -441,6 +676,52 @@ def _setup_readline(
         return _noop
 
 
+class _Spinner:
+    """Lightweight TTY-only status indicator while waiting for Brain/tools."""
+
+    def __init__(self, out: IO[str], *, enabled: bool, label: str = "thinking...") -> None:
+        self._out = out
+        self._enabled = enabled
+        self._label = label
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._active = False
+
+    def start(self) -> None:
+        if not self._enabled or self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._spin, daemon=True)
+        self._thread.start()
+
+    def _spin(self) -> None:
+        frames = "|/-\\"
+        idx = 0
+        while not self._stop.is_set():
+            with self._lock:
+                if self._stop.is_set():
+                    break
+                self._out.write(f"\r\033[2m{frames[idx % len(frames)]} {self._label} (Ctrl+C to stop)\033[0m")
+                self._out.flush()
+                self._active = True
+            idx += 1
+            self._stop.wait(0.12)
+
+    def clear(self) -> None:
+        if not self._enabled:
+            return
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.3)
+        self._thread = None
+        with self._lock:
+            if self._active:
+                self._out.write("\r\033[K")
+                self._out.flush()
+                self._active = False
+
+
 def run_repl(
     agi: AGIAgent,
     *,
@@ -499,15 +780,44 @@ def run_repl(
                 continue
             if clean.lower() in ("exit", "quit", "/exit", "/quit"):
                 break
-            if clean.startswith("/") and _handle_cli_command(agi, clean, renderer):
-                continue
+            if clean.startswith("/"):
+                try:
+                    if _handle_cli_command(agi, clean, renderer):
+                        continue
+                except KeyboardInterrupt:
+                    renderer.out.write("\n" + renderer._c(_Ansi.YELLOW, "(Task stopped)") + "\n")
+                    renderer.out.flush()
+                    continue
+                except Exception as exc:
+                    renderer.render_error(str(exc))
+                    continue
 
             t0 = time.perf_counter()
+            spinner = _Spinner(renderer.out, enabled=use_readline)
+
+            def _on_step(step: AgentStep) -> None:
+                spinner.clear()
+                renderer.on_step(step)
+
+            spinner.start()
             try:
-                res = agi.chat(clean, on_step=renderer.on_step)
+                resolved_prompt, attached_images = _resolve_at_mentions(clean, Path(agi.workspace))
+                res = agi.chat(
+                    resolved_prompt,
+                    images=attached_images or None,
+                    on_step=_on_step,
+                )
+                spinner.clear()
                 dt = (time.perf_counter() - t0) * 1000.0
                 renderer.render_response(res.text, elapsed_ms=dt, tool_calls=res.tool_calls_made)
+                if renderer.auto_suggest:
+                    renderer.render_suggestions(_generate_suggestions(agi))
+            except KeyboardInterrupt:
+                spinner.clear()
+                renderer.out.write("\n" + renderer._c(_Ansi.YELLOW, "(Task stopped)") + "\n")
+                renderer.out.flush()
             except Exception as exc:
+                spinner.clear()
                 renderer.render_error(str(exc))
     finally:
         save_history()
@@ -525,13 +835,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lab-dir", default="data/largelab", help="Central LargeLab storage dir")
     p.add_argument("--model", default=None, help="Override Brain model ID")
     p.add_argument("--sockfile", default=None, help="Custom Brain Unix socket path")
-    p.add_argument("--auto-start", action="store_true", help="Auto-start aieco-brain if not running")
+    p.add_argument(
+        "--auto-start",
+        dest="auto_start",
+        action="store_true",
+        default=True,
+        help="Auto-start aieco-brain if not running (default: enabled)",
+    )
+    p.add_argument(
+        "--no-auto-start",
+        dest="auto_start",
+        action="store_false",
+        help="Do not auto-start aieco-brain if not running",
+    )
     p.add_argument("--no-system-tools", action="store_true", help="Disable desktop/OS automation tools")
     p.add_argument("--no-coding-tools", action="store_true", help="Disable workspace file/shell tools")
     p.add_argument("--no-web-tools", action="store_true", help="Disable web_fetch and http_request tools")
     p.add_argument("--restrict-workspace", action="store_true", help="Restrict file tools inside --workspace")
     p.add_argument("--ask-tools", action="store_true", help="Prompt before executing shell/write/system tools")
     p.add_argument("--session", default=None, help="Resume or name a persistent session ID")
+    p.add_argument("--image", action="append", default=None, help="Attach image path (repeatable)")
     p.add_argument("--container-image", default=None, help="Attach an isolated container sandbox image")
     p.add_argument("--json", action="store_true", help="Emit JSON output in headless/CI mode")
     p.add_argument("--plain", action="store_true", help="Disable ANSI colors")
@@ -593,7 +916,13 @@ def main(
 
         if prompt_text is not None:
             t0 = time.perf_counter()
-            res = agi.chat(prompt_text, on_step=None if args.json else ui.on_step)
+            resolved_prompt, at_images = _resolve_at_mentions(prompt_text, Path(agi.workspace))
+            cli_images = [Path(p) for p in (args.image or [])] + at_images
+            res = agi.chat(
+                resolved_prompt,
+                images=cli_images or None,
+                on_step=None if args.json else ui.on_step,
+            )
             dt = round((time.perf_counter() - t0) * 1000.0, 2)
             if args.json:
                 out_stream.write(
