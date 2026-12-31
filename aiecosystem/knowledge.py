@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .rag import RAGAnswer, RAGIndex, SearchHit, tokenize
-from .types import AIEcosystemError
+from .types import AIEcosystemError, open_sqlite
 
 
 @dataclass
@@ -297,7 +297,7 @@ class KnowledgeGraph:
     def save(self, path: str | Path) -> Path:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(str(target)) as conn:
+        with open_sqlite(target) as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS entities (id TEXT PRIMARY KEY, kind TEXT, attributes TEXT, observations TEXT)"
             )
@@ -331,7 +331,7 @@ class KnowledgeGraph:
         self.entities.clear()
         self.out_edges.clear()
         self.in_edges.clear()
-        with sqlite3.connect(str(src)) as conn:
+        with open_sqlite(src) as conn:
             for eid, kind, attrs_j, obs_j in conn.execute(
                 "SELECT id, kind, attributes, observations FROM entities"
             ):
