@@ -14,6 +14,7 @@ from .catalog import (
     ModelName,
     SchedulerName,
     TaskTypeName,
+    build_live_catalog_from_brain,
     discover_catalog,
 )
 from .components import BrainConfigManager, LogManager, ModelRegistry, SoulManager
@@ -140,7 +141,7 @@ class Brain:
         sock_path: str | Path | None = None,
         sockfile: str | Path | None = None,
         auto_start: bool = False,
-        timeout: float = 600.0,
+        timeout: float | None = None,
     ) -> None:
         self._auto_start = auto_start
         self.transport = UnixBrainTransport(
@@ -222,8 +223,20 @@ class Brain:
             ]
         return items
 
-    def catalog(self) -> LiveCatalog:
-        """Return live autocomplete namespace merging built-in and imported/pulled IDs."""
+    def catalog(self, *, live: bool = True) -> LiveCatalog:
+        """Return live autocomplete namespace asked directly from Brain (with offline fallback)."""
+        if live and self.is_running():
+            try:
+                topo = self.topology()
+                loras = list(self.transport.request("loras").get("loras") or [])
+                return build_live_catalog_from_brain(
+                    topo,
+                    loras,
+                    home=self.transport.home,
+                    config_path=self.transport.config_path,
+                )
+            except Exception:
+                pass
         return discover_catalog(self.transport.home, self.transport.config_path)
 
     def suggest(

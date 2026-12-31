@@ -779,6 +779,72 @@ def discover_catalog(
     )
 
 
+def build_live_catalog_from_brain(
+    topology: dict[str, Any],
+    loras: list[dict[str, Any]],
+    *,
+    home: str | Path | None = None,
+    config_path: str | Path | None = None,
+) -> LiveCatalog:
+    """Build a dynamic LiveCatalog directly from live aieco-brain `topology` + `loras` responses."""
+    dyn_models: list[str] = []
+    dyn_caps: list[str] = []
+    dyn_providers: list[str] = []
+
+    for row in topology.get("models") or []:
+        if not isinstance(row, dict):
+            continue
+        mid = str(row.get("id") or "").strip()
+        if mid:
+            dyn_models.append(mid)
+        for c in row.get("capabilities") or []:
+            cs = str(c).strip()
+            if cs:
+                dyn_caps.append(cs)
+        prov = str(row.get("provider") or "").strip()
+        if prov:
+            dyn_providers.append(prov)
+
+    installed_by_model: dict[str, list[str]] = {mid: [] for mid in dyn_models}
+    installed_all: list[str] = []
+    shared_loras_list: list[str] = []
+    for row in loras:
+        if not isinstance(row, dict) or not row.get("usable", True):
+            continue
+        name = str(row.get("name") or row.get("id") or "").strip()
+        if not name:
+            continue
+        if name not in installed_all:
+            installed_all.append(name)
+        compat = [str(m).strip() for m in (row.get("compatible_models") or []) if str(m).strip()]
+        primary_m = str(row.get("model") or "").strip()
+        if primary_m and primary_m not in compat:
+            compat.append(primary_m)
+        for mid in compat:
+            installed_by_model.setdefault(mid, [])
+            if name not in installed_by_model[mid]:
+                installed_by_model[mid].append(name)
+        if row.get("shared", False) or len(compat) > 1:
+            if name not in shared_loras_list:
+                shared_loras_list.append(name)
+
+    offline = discover_catalog(home, config_path)
+    return LiveCatalog(
+        models=_values_to_namespace(dyn_models),
+        loras=_values_to_namespace(installed_all),
+        minmap=offline.minmap,
+        capabilities=_values_to_namespace(dyn_caps) if dyn_caps else offline.capabilities,
+        providers=_merge_enum_and_dynamic(Providers, dyn_providers),
+        log_levels=offline.log_levels,
+        task_types=offline.task_types,
+        schedulers=offline.schedulers,
+        soul_kinds=offline.soul_kinds,
+        installed_loras_by_model=installed_by_model,
+        installed_loras_all=installed_all,
+        shared_loras=shared_loras_list,
+    )
+
+
 __all__ = [
     "Capabilities",
     "CapabilityName",
@@ -800,5 +866,6 @@ __all__ = [
     "SoulKinds",
     "TaskTypeName",
     "TaskTypes",
+    "build_live_catalog_from_brain",
     "discover_catalog",
 ]

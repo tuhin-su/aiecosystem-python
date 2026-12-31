@@ -1147,6 +1147,34 @@ capabilities = ["ocr", "vision"]
         self.assertEqual(normalize_lora_list(frozenset({(LoRAs.QWEN_EDIT_SKIN, 0.7)})), ["qwen-edit-skin:0.7"])
         self.assertEqual(normalize_lora_list([{LoRAs.LIGHTNING_4STEPS}]), ["Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16"])
 
+    def test_dynamic_catalog_asks_brain_for_models_and_loras(self) -> None:
+        from aiecosystem.catalog import build_live_catalog_from_brain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_fake_home(home)
+            cat = build_live_catalog_from_brain(
+                {
+                    "models": [
+                        {"id": "qwen_image_edit", "capabilities": ["image_generation", "image_editing"]},
+                        {"id": "qwen3_vl_8b_thinking", "capabilities": ["chat", "thinking"]},
+                    ]
+                },
+                [
+                    {"name": "qwen-edit-skin", "usable": True, "compatible_models": ["qwen_image_edit"], "shared": True},
+                    {"name": "qwen-edit-multi-angles", "usable": True, "compatible_models": ["qwen_image_edit"], "shared": True},
+                    {"name": "broken-lora", "usable": False, "compatible_models": ["qwen_image_edit"]},
+                ],
+                home=home,
+            )
+            self.assertEqual(cat.suggest("models")["models"], ["qwen_image_edit", "qwen3_vl_8b_thinking"])
+            self.assertEqual(cat.suggest("loras")["loras"], ["qwen-edit-skin", "qwen-edit-multi-angles"])
+            self.assertEqual(
+                cat.suggest("loras", model="qwen_image_edit")["loras"],
+                ["qwen-edit-skin", "qwen-edit-multi-angles"],
+            )
+            self.assertEqual(cat.suggest("loras", model="qwen3_vl_8b_thinking")["loras"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

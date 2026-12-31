@@ -42,7 +42,7 @@ class UnixBrainTransport:
         sock_path: str | Path | None = None,
         sockfile: str | Path | None = None,
         auto_start: bool = False,
-        timeout: float = 600.0,
+        timeout: float | None = None,
     ) -> None:
         self.home = resolve_engine_home(home)
         if config_path is not None:
@@ -155,17 +155,29 @@ class UnixBrainTransport:
         raw_line = (json.dumps(body) + "\n").encode("utf-8")
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.settimeout(self.timeout)
+                sock.settimeout(5.0 if self.timeout is None else self.timeout)
                 sock.connect(str(self.sock_path))
                 sock.sendall(raw_line)
+                sock.settimeout(2.0 if self.timeout is None else self.timeout)
                 buf = bytearray()
                 while True:
-                    chunk = sock.recv(65536)
+                    try:
+                        chunk = sock.recv(65536)
+                    except TimeoutError:
+                        if self.timeout is None:
+                            if self.is_running():
+                                continue
+                            raise AIEcosystemError(
+                                f"aieco-brain stopped while waiting for '{action}' on {self.sock_path}"
+                            )
+                        raise
                     if not chunk:
                         break
                     buf.extend(chunk)
                     if b"\n" in chunk:
                         break
+        except AIEcosystemError:
+            raise
         except OSError as exc:
             raise AIEcosystemError(
                 f"Cannot connect to Brain Unix socket at {self.sock_path}: {exc}. "
@@ -185,9 +197,10 @@ class UnixBrainTransport:
         body["action"] = action
         raw_line = (json.dumps(body) + "\n").encode("utf-8")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(self.timeout)
+            sock.settimeout(5.0 if self.timeout is None else self.timeout)
             sock.connect(str(self.sock_path))
             sock.sendall(raw_line)
+            sock.settimeout(self.timeout)
             f = sock.makefile("r", encoding="utf-8", errors="replace")
             for line in f:
                 line = line.strip()
