@@ -738,6 +738,18 @@ class TestFrameworkExtensions(unittest.TestCase):
             self.assertIn("Compacted", out4)
             self.assertIn("Running suggestion [1]:", out4)
 
+            # 7. ANSI Markdown rendering (bold, bullets, headings, code blocks)
+            from aiecosystem.cli import _render_markdown
+
+            md_in = "### Title\nI am **AIEcosystem** with `fast` tools.\n- item one\n```python\nx = 1\n```"
+            md_color = _render_markdown(md_in, color=True)
+            self.assertIn("\033[1mAIEcosystem\033[0m", md_color)
+            self.assertIn("\033[36mfast\033[0m", md_color)
+            self.assertIn("•", md_color)
+            self.assertIn("┌─ python", md_color)
+            self.assertIn("└─", md_color)
+            self.assertEqual(_render_markdown(md_in, color=False), md_in)
+
     def test_cron_manager_scheduler_tasks_kill_and_cli(self) -> None:
         import io
         from datetime import datetime

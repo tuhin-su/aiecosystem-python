@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shutil
 import sys
 import threading
 import time
@@ -22,12 +24,103 @@ class _Ansi:
     RESET = "\033[0m"
     BOLD = "\033[1m"
     DIM = "\033[2m"
+    ITALIC = "\033[3m"
+    UNDERLINE = "\033[4m"
     CYAN = "\033[36m"
     GREEN = "\033[32m"
     YELLOW = "\033[33m"
     RED = "\033[31m"
     MAGENTA = "\033[35m"
     BLUE = "\033[34m"
+
+
+def _term_width(default: int = 80) -> int:
+    try:
+        return max(40, min(shutil.get_terminal_size((default, 24)).columns, 120))
+    except Exception:
+        return default
+
+
+def _render_inline_md(line: str, *, color: bool) -> str:
+    """Render inline Markdown (**bold**, *italic*, `code`, [text](url)) using ANSI escapes."""
+    if not color:
+        return line
+
+    code_spans: list[str] = []
+
+    def _save_code(m: re.Match[str]) -> str:
+        idx = len(code_spans)
+        code_spans.append(f"{_Ansi.CYAN}{m.group(1)}{_Ansi.RESET}")
+        return f"\x00CODE{idx}\x00"
+
+    out = re.sub(r"`([^`\n]+)`", _save_code, line)
+    out = re.sub(
+        r"\[([^\]]+)\]\(([^)]+)\)",
+        lambda m: f"{_Ansi.UNDERLINE}{_Ansi.CYAN}{m.group(1)}{_Ansi.RESET} {_Ansi.DIM}({m.group(2)}){_Ansi.RESET}",
+        out,
+    )
+    out = re.sub(r"\*\*([^\n*]+?)\*\*", lambda m: f"{_Ansi.BOLD}{m.group(1)}{_Ansi.RESET}", out)
+    out = re.sub(r"(?<!\*)\*([^\n*]+?)\*(?!\*)", lambda m: f"{_Ansi.ITALIC}{m.group(1)}{_Ansi.RESET}", out)
+    for idx, span in enumerate(code_spans):
+        out = out.replace(f"\x00CODE{idx}\x00", span)
+    return out
+
+
+def _render_markdown(text: str, *, color: bool) -> str:
+    """Render Markdown blocks (headings, bullets, blockquotes, rules, fenced code) for terminal UI."""
+    if not color:
+        return text
+
+    width = min(_term_width(), 72)
+    lines = text.splitlines()
+    out: list[str] = []
+    in_code = False
+
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            lang = stripped[3:].strip()
+            if not in_code:
+                in_code = True
+                label = f" {lang} " if lang else ""
+                out.append(f"{_Ansi.DIM}┌─{label}{'─' * max(4, width - 2 - len(label))}{_Ansi.RESET}")
+            else:
+                in_code = False
+                out.append(f"{_Ansi.DIM}└{'─' * (width - 1)}{_Ansi.RESET}")
+            continue
+
+        if in_code:
+            out.append(f"{_Ansi.DIM}│{_Ansi.RESET} {_Ansi.CYAN}{raw}{_Ansi.RESET}")
+            continue
+
+        if re.match(r"^(?:---+|___+|\*\*\*+)$", stripped):
+            out.append(f"{_Ansi.DIM}{'─' * width}{_Ansi.RESET}")
+            continue
+
+        hm = re.match(r"^(#{1,4})\s+(.*)$", raw)
+        if hm:
+            heading = _render_inline_md(hm.group(2).strip(), color=True)
+            out.append(f"{_Ansi.BOLD}{_Ansi.CYAN}{heading}{_Ansi.RESET}")
+            continue
+
+        bm = re.match(r"^(\s*)[-*]\s+(.*)$", raw)
+        if bm:
+            indent = bm.group(1)
+            body = _render_inline_md(bm.group(2), color=True)
+            out.append(f"{indent}{_Ansi.CYAN}•{_Ansi.RESET} {body}")
+            continue
+
+        qm = re.match(r"^>\s?(.*)$", raw)
+        if qm:
+            body = _render_inline_md(qm.group(1), color=True)
+            out.append(f"{_Ansi.DIM}│{_Ansi.RESET} {body}")
+            continue
+
+        out.append(_render_inline_md(raw, color=True))
+
+    if in_code:
+        out.append(f"{_Ansi.DIM}└{'─' * (width - 1)}{_Ansi.RESET}")
+    return "\n".join(out)
 
 
 class TerminalUI:
@@ -61,18 +154,15 @@ class TerminalUI:
         rag_n = stats["rag_chunks"]
         kg_n = stats["kg_entities"]
         exp_n = stats["total_experiences"]
+        model_label = agi.agent.model or "default"
 
-        w = 64
-        top = "+" + "-" * (w - 2) + "+"
-        lines = [
-            top,
-            f"| {self._c(_Ansi.BOLD + _Ansi.CYAN, 'AIEcosystem AGI Terminal'):<{w - 4}} |",
-            f"| Workspace : {str(agi.workspace)[:w - 17]:<{w - 16}} |",
-            f"| Tools: {tools_n:<3} | Skills: {skills_n:<3} | RAG: {rag_n:<4} | KG: {kg_n:<4} | Exp: {exp_n:<4} |",
-            top,
-            self._c(_Ansi.DIM, "Type a message, /help for commands, or /exit to quit."),
-        ]
-        self.out.write("\n".join(lines) + "\n\n")
+        header = f"{self._c(_Ansi.CYAN + _Ansi.BOLD, '●')} {self._c(_Ansi.BOLD, 'AIEcosystem AGI Terminal')}"
+        meta = self._c(
+            _Ansi.DIM,
+            f"  {agi.workspace} · model={model_label} · tools={tools_n} · skills={skills_n} · rag={rag_n} · kg={kg_n} · exp={exp_n}",
+        )
+        hint = self._c(_Ansi.DIM, "  Type a message, /help for commands, or /exit to quit.")
+        self.out.write(f"\n{header}\n{meta}\n{hint}\n")
         self.out.flush()
 
     def on_step(self, step: AgentStep) -> None:
@@ -88,7 +178,7 @@ class TerminalUI:
                 if len(preview) > 100:
                     preview = preview[:97] + "..."
                 self.out.write(
-                    f"  {self._c(_Ansi.YELLOW, '▶')} {self._c(_Ansi.BOLD, tname)}({self._c(_Ansi.DIM, args)})\n"
+                    f"  {self._c(_Ansi.YELLOW, '●')} {self._c(_Ansi.BOLD, tname)}({self._c(_Ansi.DIM, args)})\n"
                 )
                 self.out.write(
                     f"    {self._c(_Ansi.GREEN, '↳')} {self._c(_Ansi.DIM, preview)}\n"
@@ -122,10 +212,22 @@ class TerminalUI:
             return True
         return ans in ("y", "yes")
 
+    def render_rule(self) -> None:
+        if self.color:
+            self.out.write(f"{self._c(_Ansi.DIM, '─' * _term_width())}\n")
+            self.out.flush()
+
     def render_response(self, text: str, *, elapsed_ms: float = 0.0, tool_calls: int = 0) -> None:
-        meta = f"[{elapsed_ms:.0f}ms" + (f", {tool_calls} tools]" if tool_calls else "]")
-        self.out.write(f"\n{self._c(_Ansi.CYAN + _Ansi.BOLD, 'agi')} {self._c(_Ansi.DIM, meta)}\n")
-        self.out.write(text.rstrip() + "\n\n")
+        rendered = _render_markdown(text.rstrip(), color=self.color)
+        lines = rendered.splitlines() or [""]
+        bullet = self._c(_Ansi.CYAN + _Ansi.BOLD, "●")
+        self.out.write(f"\n{bullet} {lines[0]}\n")
+        for line in lines[1:]:
+            self.out.write(f"  {line}\n")
+        if elapsed_ms > 0 or tool_calls > 0:
+            meta = f"[{elapsed_ms:.0f}ms" + (f", {tool_calls} tools]" if tool_calls else "]")
+            self.out.write(f"  {self._c(_Ansi.DIM, meta)}\n")
+        self.out.write("\n")
         self.out.flush()
 
     def render_error(self, msg: str) -> None:
@@ -747,14 +849,16 @@ def run_repl(
         while True:
             try:
                 if use_readline:
-                    prompt_str = renderer._c(_Ansi.BOLD + _Ansi.BLUE, "you> ", for_readline=True)
+                    renderer.render_rule()
+                    prompt_str = renderer._c(_Ansi.BOLD + _Ansi.CYAN, "> ", for_readline=True)
                     line = input(prompt_str)
                     while line.endswith("\\"):
-                        cont_prompt = renderer._c(_Ansi.DIM, "...  ", for_readline=True)
+                        cont_prompt = renderer._c(_Ansi.DIM, "  ", for_readline=True)
                         line = line[:-1] + "\n" + input(cont_prompt)
+                    renderer.render_rule()
                 else:
                     if hasattr(inp, "isatty") and inp.isatty():
-                        renderer.out.write(renderer._c(_Ansi.BOLD + _Ansi.BLUE, "you> "))
+                        renderer.out.write(renderer._c(_Ansi.BOLD + _Ansi.CYAN, "> "))
                         renderer.out.flush()
                     raw_line = inp.readline()
                     if not raw_line:
