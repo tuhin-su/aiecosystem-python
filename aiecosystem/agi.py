@@ -33,7 +33,7 @@ class AGIAgent:
         system_prompt: str | None = None,
         enable_coding_tools: bool = True,
         enable_system_tools: bool = True,
-        enable_multimodal_tools: bool = True,
+        enable_multimodal_tools: bool = False,
         enable_web_tools: bool = True,
         container: Any = None,
         mcp_clients: list[Any] | None = None,

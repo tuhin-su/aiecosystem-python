@@ -964,7 +964,7 @@ capabilities = ["ocr", "vision"]
                 # Dedicated IPC 'ocr' action + Brain.ocr() chat route + Embedding cosine matrix
                 img = brain.generate_image("ram_only portrait", scheduler="karras", vae_tiling=True)
                 ocr_res = brain.ocr(img, model="ocr_reader")
-                self.assertEqual(ocr_res.text, "[ocr_reader] Extract all text accurately as markdown. [image]")
+                self.assertEqual(ocr_res.text, "[ocr_reader] OCR: [image]")
                 direct_ocr = brain.transport.request("ocr", {"image": "AA==", "model": "ocr_reader", "prompt": "read"})
                 self.assertEqual(direct_ocr["response"]["choices"][0]["message"]["content"], "[ocr:1] read")
 

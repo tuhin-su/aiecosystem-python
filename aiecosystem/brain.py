@@ -465,13 +465,13 @@ class Brain:
     def ocr(
         self,
         image: ImageInput | list[ImageInput] | tuple[ImageInput, ...],
-        prompt: str | None = "Extract all text accurately as markdown.",
+        prompt: str | None = "OCR:",
         *,
         model: ModelName | None = None,
         **params: Any,
     ) -> ChatResult:
         pages = normalize_image_list(image)
-        text = "" if prompt is None else prompt
+        text = "OCR:" if not prompt else prompt
         target_model = (model or "").strip()
         if not target_model:
             matches = self.models.by_capability("ocr")
