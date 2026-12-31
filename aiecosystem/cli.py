@@ -928,6 +928,308 @@ _GNU_READLINE_BINDINGS = (
 )
 
 
+def _get_live_suggestions(buf: str, cursor: int, workspace: Path) -> tuple[int, int, list[str]]:
+    """Return (tok_start, tok_end, suggestions) for live @file or /command popups."""
+    left = buf[:cursor]
+    ws_idx = max(left.rfind(" "), left.rfind("\t"), left.rfind("\n"))
+    tok_start = ws_idx + 1
+    tok_end = cursor
+    token = left[tok_start:tok_end]
+    before = left[:tok_start].strip()
+
+    if token.startswith("@"):
+        return tok_start, tok_end, _complete_workspace_paths(token, workspace)[:8]
+    if not before and token.startswith("/"):
+        return tok_start, tok_end, [c for c in _CLI_COMMANDS if c.startswith(token)][:8]
+    if before:
+        parts = before.split()
+        if len(parts) == 1 and parts[0].lower() in _CLI_SUBCOMMANDS:
+            subs = _CLI_SUBCOMMANDS[parts[0].lower()]
+            return tok_start, tok_end, [s for s in subs if s.startswith(token)][:8]
+    return 0, 0, []
+
+
+class _InteractiveLineEditor:
+    """Pure-stdlib raw-TTY line editor with live @file and /command popup suggestions."""
+
+    def __init__(
+        self,
+        *,
+        out: IO[str],
+        workspace: Path,
+        history_path: Path | None = None,
+        color: bool = True,
+    ) -> None:
+        self.out = out
+        self.workspace = workspace.resolve()
+        self.history_path = history_path
+        self.color = color
+        self.history: list[str] = []
+        self._kill_buf = ""
+        self._load_history()
+
+    def _load_history(self) -> None:
+        if self.history_path is not None and self.history_path.is_file():
+            try:
+                lines = self.history_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                self.history = [ln for ln in lines if ln.strip()][-1000:]
+            except Exception:
+                pass
+
+    def save_history(self) -> None:
+        if self.history_path is None:
+            return
+        try:
+            self.history_path.parent.mkdir(parents=True, exist_ok=True)
+            self.history_path.write_text("\n".join(self.history[-1000:]) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+
+    def _read_key(self, fd: int) -> str:
+        import os
+        import select
+
+        b = os.read(fd, 1)
+        if not b:
+            return ""
+        if b == b"\x1b":
+            r, _, _ = select.select([fd], [], [], 0.04)
+            if not r:
+                return "\x1b"
+            seq = bytearray(b)
+            while True:
+                r2, _, _ = select.select([fd], [], [], 0.01)
+                if not r2:
+                    break
+                nxt = os.read(fd, 1)
+                if not nxt:
+                    break
+                seq.extend(nxt)
+                if len(seq) >= 2 and (64 <= nxt[0] <= 126) and not (len(seq) == 2 and nxt[0] in (ord("["), ord("O"))):
+                    break
+                if len(seq) > 12:
+                    break
+            return seq.decode("utf-8", errors="replace")
+        # Decode multi-byte UTF-8 character
+        first = b[0]
+        need = 0
+        if (first & 0b11100000) == 0b11000000:
+            need = 1
+        elif (first & 0b11110000) == 0b11100000:
+            need = 2
+        elif (first & 0b11111000) == 0b11110000:
+            need = 3
+        if need:
+            buf = bytearray(b)
+            for _ in range(need):
+                buf.extend(os.read(fd, 1))
+            return buf.decode("utf-8", errors="replace")
+        return b.decode("utf-8", errors="replace")
+
+    def _render(
+        self,
+        prompt_plain: str,
+        prompt_styled: str,
+        buf: str,
+        cursor: int,
+        suggestions: list[str],
+        sel_idx: int,
+    ) -> None:
+        self.out.write(f"\r\033[J{prompt_styled}{buf}")
+        if suggestions:
+            for i, item in enumerate(suggestions):
+                if i == sel_idx:
+                    marker = f"\033[36;1m› {item}\033[0m" if self.color else f"> {item}"
+                else:
+                    marker = f"\033[2m  {item}\033[0m" if self.color else f"  {item}"
+                self.out.write(f"\r\n  {marker}")
+            self.out.write(f"\033[{len(suggestions)}A")
+        col = len(prompt_plain) + cursor
+        self.out.write("\r" + (f"\033[{col}C" if col > 0 else ""))
+        self.out.flush()
+
+    def read_line(self, prompt_plain: str = "> ", prompt_styled: str | None = None) -> str:
+        import termios
+        import tty
+
+        p_styled = prompt_styled if prompt_styled is not None else prompt_plain
+        fd = sys.stdin.fileno()
+        old_attrs = termios.tcgetattr(fd)
+        buf = ""
+        cursor = 0
+        hist_idx = len(self.history)
+        draft = ""
+        sel_idx = 0
+        dismissed_token: str | None = None
+
+        try:
+            tty.setraw(fd)
+            while True:
+                t_start, t_end, suggestions = _get_live_suggestions(buf, cursor, self.workspace)
+                cur_tok = buf[t_start:t_end] if suggestions else ""
+                if dismissed_token is not None and cur_tok == dismissed_token:
+                    suggestions = []
+                else:
+                    dismissed_token = None
+                if sel_idx >= len(suggestions):
+                    sel_idx = 0
+
+                self._render(prompt_plain, p_styled, buf, cursor, suggestions, sel_idx)
+                key = self._read_key(fd)
+                if not key:
+                    raise EOFError()
+
+                if key in ("\r", "\n"):
+                    self.out.write("\r\033[J" + p_styled + buf + "\r\n")
+                    self.out.flush()
+                    if buf.strip() and (not self.history or self.history[-1] != buf):
+                        self.history.append(buf)
+                    return buf
+
+                if key == "\x03":  # Ctrl+C
+                    self.out.write("\r\033[J" + p_styled + buf + "^C\r\n")
+                    self.out.flush()
+                    raise KeyboardInterrupt()
+
+                if key == "\x04":  # Ctrl+D
+                    if not buf:
+                        self.out.write("\r\033[J\r\n")
+                        self.out.flush()
+                        raise EOFError()
+                    continue
+
+                if key == "\x0f":  # Ctrl+O
+                    self.out.write("\r\033[J\r\n")
+                    self.out.flush()
+                    return "/expand"
+
+                if key == "\x07":  # Ctrl+G
+                    self.out.write("\r\033[J\r\n")
+                    self.out.flush()
+                    return "/suggestion"
+
+                if key == "\x14":  # Ctrl+T
+                    self.out.write("\r\033[J\r\n")
+                    self.out.flush()
+                    return "/status"
+
+                if key == "\x0c":  # Ctrl+L
+                    self.out.write("\033[2J\033[H")
+                    self.out.flush()
+                    continue
+
+                if key == "\x1b":  # bare Esc
+                    if suggestions:
+                        dismissed_token = cur_tok
+                    continue
+
+                if key == "\t":  # Tab accepts highlighted suggestion
+                    if suggestions:
+                        chosen = suggestions[sel_idx]
+                        suffix = "" if chosen.endswith("/") or (t_end < len(buf) and buf[t_end] == " ") else " "
+                        buf = buf[:t_start] + chosen + suffix + buf[t_end:]
+                        cursor = t_start + len(chosen) + len(suffix)
+                        sel_idx = 0
+                        dismissed_token = None
+                    continue
+
+                if key in ("\x1b[A", "\x1bOA"):  # Up
+                    if suggestions:
+                        sel_idx = (sel_idx - 1) % len(suggestions)
+                    elif self.history and hist_idx > 0:
+                        if hist_idx == len(self.history):
+                            draft = buf
+                        hist_idx -= 1
+                        buf = self.history[hist_idx]
+                        cursor = len(buf)
+                    continue
+
+                if key in ("\x1b[B", "\x1bOB"):  # Down
+                    if suggestions:
+                        sel_idx = (sel_idx + 1) % len(suggestions)
+                    elif hist_idx < len(self.history):
+                        hist_idx += 1
+                        buf = draft if hist_idx == len(self.history) else self.history[hist_idx]
+                        cursor = len(buf)
+                    continue
+
+                if key in ("\x1b[D", "\x1bOD"):  # Left
+                    if cursor > 0:
+                        cursor -= 1
+                    continue
+
+                if key in ("\x1b[C", "\x1bOC"):  # Right
+                    if cursor < len(buf):
+                        cursor += 1
+                    continue
+
+                if key in ("\x01", "\x1b[H", "\x1bOH", "\x1b[1~"):  # Home / Ctrl+A
+                    cursor = 0
+                    continue
+
+                if key in ("\x05", "\x1b[F", "\x1bOF", "\x1b[4~"):  # End / Ctrl+E
+                    cursor = len(buf)
+                    continue
+
+                if key in ("\x1b[1;5D", "\x1b[5D", "\x1bb"):  # Ctrl+Left / Alt+B
+                    while cursor > 0 and buf[cursor - 1].isspace():
+                        cursor -= 1
+                    while cursor > 0 and not buf[cursor - 1].isspace():
+                        cursor -= 1
+                    continue
+
+                if key in ("\x1b[1;5C", "\x1b[5C", "\x1bf"):  # Ctrl+Right / Alt+F
+                    while cursor < len(buf) and not buf[cursor].isspace():
+                        cursor += 1
+                    while cursor < len(buf) and buf[cursor].isspace():
+                        cursor += 1
+                    continue
+
+                if key in ("\x7f", "\x08"):  # Backspace
+                    if cursor > 0:
+                        buf = buf[: cursor - 1] + buf[cursor:]
+                        cursor -= 1
+                    continue
+
+                if key == "\x1b[3~":  # Delete
+                    if cursor < len(buf):
+                        buf = buf[:cursor] + buf[cursor + 1 :]
+                    continue
+
+                if key == "\x17":  # Ctrl+W (kill prev word)
+                    orig = cursor
+                    while cursor > 0 and buf[cursor - 1].isspace():
+                        cursor -= 1
+                    while cursor > 0 and not buf[cursor - 1].isspace():
+                        cursor -= 1
+                    self._kill_buf = buf[cursor:orig]
+                    buf = buf[:cursor] + buf[orig:]
+                    continue
+
+                if key == "\x15":  # Ctrl+U (clear to start)
+                    self._kill_buf = buf[:cursor]
+                    buf = buf[cursor:]
+                    cursor = 0
+                    continue
+
+                if key == "\x0b":  # Ctrl+K (kill to end)
+                    self._kill_buf = buf[cursor:]
+                    buf = buf[:cursor]
+                    continue
+
+                if key == "\x19":  # Ctrl+Y (yank)
+                    if self._kill_buf:
+                        buf = buf[:cursor] + self._kill_buf + buf[cursor:]
+                        cursor += len(self._kill_buf)
+                    continue
+
+                if len(key) >= 1 and key.isprintable():
+                    buf = buf[:cursor] + key + buf[cursor:]
+                    cursor += len(key)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+
+
 def _setup_readline(
     inp: IO[str],
     *,
@@ -1052,18 +1354,46 @@ def run_repl(
         if getattr(agi.hub, "db_path", None) is not None
         else Path.home() / ".agi" / "cli_history"
     )
-    save_history = _setup_readline(
-        inp,
-        workspace=Path(agi.workspace),
-        history_path=history_path,
-    )
+    editor: _InteractiveLineEditor | None = None
+    if use_readline:
+        try:
+            import termios  # noqa: F401
+
+            editor = _InteractiveLineEditor(
+                out=renderer.out,
+                workspace=Path(agi.workspace),
+                history_path=history_path,
+                color=renderer.color,
+            )
+            save_history = editor.save_history
+        except Exception:
+            editor = None
+            save_history = _setup_readline(
+                inp,
+                workspace=Path(agi.workspace),
+                history_path=history_path,
+            )
+    else:
+        save_history = _setup_readline(
+            inp,
+            workspace=Path(agi.workspace),
+            history_path=history_path,
+        )
     agi.on_steps = renderer.render_steps
     renderer.banner(agi)
 
     try:
         while True:
             try:
-                if use_readline:
+                if editor is not None:
+                    renderer.render_rule()
+                    p_styled = renderer._c(_Ansi.BOLD + _Ansi.CYAN, "> ")
+                    line = editor.read_line("> ", p_styled)
+                    while line.endswith("\\"):
+                        c_styled = renderer._c(_Ansi.DIM, "  ")
+                        line = line[:-1] + "\n" + editor.read_line("  ", c_styled)
+                    renderer.render_rule()
+                elif use_readline:
                     renderer.render_rule()
                     prompt_str = renderer._c(_Ansi.BOLD + _Ansi.CYAN, "> ", for_readline=True)
                     line = input(prompt_str)

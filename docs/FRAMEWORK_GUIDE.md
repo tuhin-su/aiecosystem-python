@@ -634,3 +634,22 @@ pm.enable_plugin(plug.manifest.name)
 - **Thread Safety**: `BrainConfigManager`, `ModelRegistry`, `RAGIndex`, `KnowledgeGraph`, and `CentralLearningHub` all use `threading.RLock()` and `sqlite3(..., timeout=30.0)` so parallel `ModelSet.ask_all(parallel=True)`, `ToolRegistry.execute_batch(parallel=True)`, and `GraphMap` supersteps are safe.
 - **Secret Isolation**: External provider API keys registered via `brain.models.register_external(..., api_key=...)` are stored in `config/secrets.json` with `0o600` permissions, never in `config.json`.
 - **Clean `pip install` Packaging**: `pyproject.toml` (`include = ["aiecosystem*"]`) and `MANIFEST.in` (`prune docs`, `prune tests`) ensure that `docs/` and `tests/` are **never** installed into `site-packages` when users run `pip install`.
+
+---
+
+## 13. Next-Gen Agent, RAG kNN & `agi` CLI Features
+
+### `RAGIndex.knn()` & Lean Context Injection
+- `rag.knn(query, k=3, min_similarity=0.35)` performs cosine-similarity kNN retrieval (falling back to positive-score BM25 when unembedded) and filters out low-relevance chunks.
+- `Agent._build_system_prompt()` uses `rag.knn(..., k=2, min_similarity=0.38)` and skips trivial queries (`len < 4`), keeping prompts fast and compact for small local models.
+
+### `Agent` Checkpoints, Structured Outputs, Pagination & Loop Guard
+- `lazy_tools=True` on `AGIAgent` sends `list_tools(page=1, page_size=10, query="")` + 6 core coding tools + last 5 called tools.
+- `agent.run(..., response_schema=..., on_event=...)` extracts/validates JSON outputs into `AgentResult.parsed` (with 1 automatic repair turn) and emits lifecycle events (`run_start`, `step_start`, `tool_batch`, `loop_guard`, `run_end`).
+- `agent.checkpoint()` / `agent.restore(cp)` and `agent.memory.compact(keep_recent=6)` support rollback and context compaction.
+- `compiled_graph.resume(checkpoint_path)` resumes `GraphMap` workflows from saved `step_*.json` checkpoints.
+
+### `agi` Terminal UI (`~/.agi` Storage & Key Bindings)
+- Stores history, SQLite DBs, sessions, skills, plugins, and artifacts in `~/.agi` by default (`--lab-dir` to override) and auto-starts `aieco-brain` (`--no-auto-start` to disable).
+- Live popup suggestions as you type `@` (including `@..`, `@../`, `@~/`, `@/`) or `/`, ANSI Markdown rendering, `Ctrl+O` (`/expand`), `Ctrl+G` (`/suggestion`), `Ctrl+T` (`/status`), `Ctrl+C` task cancel, `Ctrl+D` exit, and `/keys` to view all shortcuts.
+- Full workflow slash commands: `/goal`, `/teamwork`, `/grill-me`, `/artifact`, `/steps`, `/suggestion` (`/1`..`/3`), `/compact`, `/model`, `/status`, `/diff`, `/policy`, `/keys`.

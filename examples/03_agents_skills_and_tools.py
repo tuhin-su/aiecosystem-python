@@ -36,8 +36,15 @@ def main() -> None:
         rag=rag,
         knowledge=kg,
     )
-    res = specialist.run('TOOL:add_numbers {"a": 19, "b": 23}')
-    print("Agent result:", res.text)
+    events: list[str] = []
+    res = specialist.run(
+        'TOOL:add_numbers {"a": 19, "b": 23}',
+        on_event=lambda ev: events.append(ev["type"]),
+    )
+    print("Agent result:", res.text, "events:", events)
+    cp = specialist.checkpoint()
+    specialist.memory.compact(keep_recent=1)
+    specialist.restore(cp)
     print("Agent plan:", specialist.plan("Deploy a local RAG service"))
 
     lead = Agent(brain, name="lead")

@@ -35,6 +35,8 @@ def main() -> None:
         )
         hits = rag.search("AF_UNIX sockets", top_k=2, mode="hybrid")
         print("RAG top hit:", hits[0].id, f"score={hits[0].score:.4f}")
+        knn_hits = rag.knn("AF_UNIX sockets", k=2, min_similarity=0.35)
+        print("RAG kNN hits:", [(h.id, round(h.score, 4)) for h in knn_hits])
         print("RAG query:", rag.query("How does AIEcosystem communicate?", top_k=2).text)
 
         # 2. KnowledgeGraph + GraphRAG (KnowledgeBase)

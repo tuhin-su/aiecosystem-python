@@ -321,9 +321,10 @@ class CompiledGraph:
         parallel: bool = True,
         max_workers: int = 4,
         checkpoint_dir: str | Path | None = None,
+        start_from: str | None = None,
     ) -> Iterator[tuple[str, dict[str, Any], GraphTraceStep]]:
         state = _safe_copy_state(initial_state)
-        frontier = self._next_nodes(START, state)
+        frontier = [start_from] if start_from is not None else self._next_nodes(START, state)
         step_num = 0
         ckpt_root = Path(checkpoint_dir) if checkpoint_dir is not None else None
         if ckpt_root is not None:
@@ -392,6 +393,50 @@ class CompiledGraph:
             trace=trace,
             steps_executed=len(trace),
             elapsed_ms=total_ms,
+        )
+
+    def resume(
+        self,
+        checkpoint_path: str | Path,
+        *,
+        next_node: str | None = None,
+        max_steps: int = 32,
+        parallel: bool = True,
+        max_workers: int = 4,
+        checkpoint_dir: str | Path | None = None,
+    ) -> GraphRunResult:
+        """Resume graph execution from a saved JSON checkpoint file."""
+        p = Path(checkpoint_path)
+        if not p.is_file():
+            raise AIEcosystemError(f"Graph checkpoint not found: {p}")
+        saved_state = json.loads(p.read_text(encoding="utf-8"))
+        if next_node is None:
+            # Infer node name from step_NNN_<node>.json and advance to its outgoing edges.
+            parts = p.stem.split("_", 2)
+            node_name = parts[2] if len(parts) == 3 else ""
+            nxt = self._next_nodes(node_name, saved_state) if node_name else []
+            target = nxt[0] if nxt else None
+        else:
+            target = next_node
+        t0 = time.perf_counter()
+        trace: list[GraphTraceStep] = []
+        final_state = _safe_copy_state(saved_state)
+        if target is not None:
+            for _node, state_snap, tr in self.stream(
+                final_state,
+                max_steps=max_steps,
+                parallel=parallel,
+                max_workers=max_workers,
+                checkpoint_dir=checkpoint_dir,
+                start_from=target,
+            ):
+                final_state = state_snap
+                trace.append(tr)
+        return GraphRunResult(
+            state=final_state,
+            trace=trace,
+            steps_executed=len(trace),
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3),
         )
 
     def to_mermaid(self, trace: list[GraphTraceStep] | None = None) -> str:

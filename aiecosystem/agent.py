@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
@@ -227,16 +228,53 @@ class ToolRegistry:
 
 
 class AgentMemory:
-    """Sliding-window working memory with optional Brain Soul & RAG/KG backing."""
+    """Sliding-window working memory with compaction and checkpoint/restore support."""
 
-    def __init__(self, max_messages: int = 40) -> None:
+    def __init__(self, max_messages: int = 40, *, char_budget: int = 0) -> None:
         self.max_messages = max_messages
+        self.char_budget = max(0, char_budget)
         self.history: list[dict[str, Any]] = []
 
     def add(self, role: str, content: Any) -> None:
         self.history.append({"role": role, "content": content})
         if self.max_messages > 0 and len(self.history) > self.max_messages:
             self.history = self.history[-self.max_messages :]
+        if self.char_budget > 0:
+            while len(self.history) > 2 and self.total_chars() > self.char_budget:
+                self.history.pop(0)
+
+    def total_chars(self) -> int:
+        return sum(len(str(m.get("content", ""))) for m in self.history)
+
+    def compact(
+        self,
+        summarizer: Callable[[str], str] | None = None,
+        *,
+        keep_recent: int = 6,
+    ) -> int:
+        """Compact older turns into a single summary entry, keeping the most recent turns."""
+        keep = max(0, keep_recent)
+        if len(self.history) <= keep + 1:
+            return 0
+        cutoff = len(self.history) - keep if keep > 0 else len(self.history)
+        older = self.history[:cutoff]
+        recent = self.history[cutoff:]
+        transcript = "\n".join(
+            f"{m.get('role', 'user')}: {str(m.get('content', ''))[:240]}" for m in older
+        )
+        if summarizer is not None:
+            summary = summarizer(transcript).strip()
+        else:
+            bullets = [f"- {m.get('role', 'user')}: {' '.join(str(m.get('content', '')).split())[:120]}" for m in older[-6:]]
+            summary = "\n".join(bullets)
+        self.history = [{"role": "assistant", "content": f"[Compacted memory]\n{summary}"}] + recent
+        return len(older)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {"history": [dict(m) for m in self.history]}
+
+    def restore(self, snap: dict[str, Any]) -> None:
+        self.history = [dict(m) for m in (snap.get("history") or [])]
 
     def clear(self) -> None:
         self.history.clear()
@@ -257,6 +295,41 @@ class AgentResult:
     tool_calls_made: int = 0
     messages: list[dict[str, Any]] = field(default_factory=list)
     final_chat: ChatResult | None = None
+    parsed: Any = None
+
+
+def _extract_json_value(text: str) -> Any:
+    """Extract JSON object/array from raw text or ```json fenced output."""
+    s = text.strip()
+    if "```" in s:
+        m = re.search(r"```(?:json)?\s*\n?(.*?)```", s, re.DOTALL | re.IGNORECASE)
+        if m:
+            s = m.group(1).strip()
+    try:
+        return json.loads(s)
+    except Exception:
+        for open_ch, close_ch in (("{", "}"), ("[", "]")):
+            i = s.find(open_ch)
+            j = s.rfind(close_ch)
+            if i != -1 and j > i:
+                try:
+                    return json.loads(s[i : j + 1])
+                except Exception:
+                    pass
+    raise ValueError("Response is not valid JSON")
+
+
+def _validate_json_schema(obj: Any, schema: dict[str, Any]) -> str | None:
+    expected_type = schema.get("type")
+    if expected_type == "object" and not isinstance(obj, dict):
+        return f"Expected JSON object, got {type(obj).__name__}"
+    if expected_type == "array" and not isinstance(obj, list):
+        return f"Expected JSON array, got {type(obj).__name__}"
+    if isinstance(obj, dict):
+        for req in schema.get("required") or ():
+            if req not in obj:
+                return f"Missing required key '{req}'"
+    return None
 
 
 class Agent:
@@ -494,6 +567,18 @@ class Agent:
                     parts.append(f"Relevant Knowledge Graph Facts:\n{facts}")
         return "\n\n".join(p for p in parts if p)
 
+    def checkpoint(self) -> dict[str, Any]:
+        """Snapshot working memory and recent tool state for rollback."""
+        return {
+            "memory": self.memory.snapshot(),
+            "recent_tools": list(self._recent_tool_names),
+        }
+
+    def restore(self, cp: dict[str, Any]) -> None:
+        """Restore working memory and recent tool state from a checkpoint."""
+        self.memory.restore(cp.get("memory") or {})
+        self._recent_tool_names = list(cp.get("recent_tools") or [])
+
     def run(
         self,
         prompt: str,
@@ -501,10 +586,17 @@ class Agent:
         images: list[ImageInput] | None = None,
         max_steps: int | None = None,
         on_step: Callable[[AgentStep], None] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        response_schema: dict[str, Any] | None = None,
         **chat_params: Any,
     ) -> AgentResult:
         t0 = time.perf_counter()
         sys_prompt = self._build_system_prompt(prompt)
+        if response_schema is not None:
+            sys_prompt += (
+                "\n\nReturn ONLY valid JSON matching this schema:\n"
+                + json.dumps(response_schema, separators=(",", ":"))
+            )
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         if self.memory.history:
             messages.extend(self.memory.history)
@@ -516,8 +608,16 @@ class Agent:
         total_calls = 0
         final_chat: ChatResult | None = None
         merged_params = {**self.default_chat_params, **chat_params}
+        last_call_sig: tuple[tuple[str, str], ...] | None = None
+        repeat_count = 0
+        schema_retried = False
+
+        if on_event:
+            on_event({"type": "run_start", "agent": self.name, "prompt": prompt})
 
         for step_idx in range(1, limit + 1):
+            if on_event:
+                on_event({"type": "step_start", "step": step_idx})
             call_kwargs: dict[str, Any] = dict(merged_params)
             tool_schemas = self._active_tool_schemas()
             if tool_schemas:
@@ -528,6 +628,24 @@ class Agent:
             final_chat = res
 
             if not res.tool_calls:
+                parsed_obj: Any = None
+                if response_schema is not None:
+                    try:
+                        parsed_obj = _extract_json_value(res.text)
+                        err_msg = _validate_json_schema(parsed_obj, response_schema)
+                    except Exception as exc:
+                        err_msg = str(exc)
+                    if err_msg is not None and not schema_retried and step_idx < limit:
+                        schema_retried = True
+                        messages.append({"role": "assistant", "content": res.text})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": f"Invalid JSON ({err_msg}). Return ONLY valid JSON matching the schema.",
+                            }
+                        )
+                        continue
+
                 step = AgentStep(step=step_idx, thought_or_text=res.text)
                 steps.append(step)
                 if on_step:
@@ -540,7 +658,10 @@ class Agent:
                     tool_calls_made=total_calls,
                     messages=messages,
                     final_chat=final_chat,
+                    parsed=parsed_obj,
                 )
+                if on_event:
+                    on_event({"type": "run_end", "agent": self.name, "tool_calls": total_calls})
                 if self.lab is not None and hasattr(self.lab, "record_agent_result"):
                     self.lab.record_agent_result(
                         self,
@@ -549,6 +670,19 @@ class Agent:
                         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                     )
                 return out
+
+            cur_sig = tuple(
+                (
+                    str((tc.get("function") or {}).get("name") or ""),
+                    str((tc.get("function") or {}).get("arguments") or "{}"),
+                )
+                for tc in res.tool_calls
+            )
+            if cur_sig == last_call_sig:
+                repeat_count += 1
+            else:
+                last_call_sig = cur_sig
+                repeat_count = 0
 
             messages.append(
                 {
@@ -564,6 +698,28 @@ class Agent:
             self._record_recent_tools(res.tool_calls)
             total_calls += len(res.tool_calls)
             messages.extend(tool_msgs)
+            if on_event:
+                on_event({"type": "tool_batch", "step": step_idx, "count": len(res.tool_calls)})
+            if repeat_count >= 1:
+                if on_event:
+                    on_event({"type": "loop_guard", "step": step_idx, "repeats": repeat_count})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Duplicate tool call detected; use the previous result or answer directly.",
+                    }
+                )
+                if repeat_count >= 2:
+                    step = AgentStep(
+                        step=step_idx,
+                        thought_or_text=res.text,
+                        tool_calls=list(res.tool_calls),
+                        tool_outputs=tool_msgs,
+                    )
+                    steps.append(step)
+                    if on_step:
+                        on_step(step)
+                    break
             step = AgentStep(
                 step=step_idx,
                 thought_or_text=res.text,
@@ -575,6 +731,8 @@ class Agent:
                 on_step(step)
 
         last_text = final_chat.text if final_chat else ""
+        if on_event:
+            on_event({"type": "run_end", "agent": self.name, "tool_calls": total_calls})
         return AgentResult(
             text=last_text,
             steps=steps,

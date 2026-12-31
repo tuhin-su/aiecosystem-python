@@ -288,6 +288,58 @@ class TestFrameworkExtensions(unittest.TestCase):
         team_res = team.run('USE_TOOL:delegate_to_agent {"agent_name": "researcher", "task": "Check ORION"}')
         self.assertIn("ECHO", team_res.text)
 
+        # Next-gen agent features: checkpoint/restore, memory compaction, response_schema, events, loop guard
+        cp = agent.checkpoint()
+        for i in range(6):
+            agent.memory.add("user", f"msg {i}")
+            agent.memory.add("assistant", f"reply {i}")
+        compacted_n = agent.memory.compact(keep_recent=2)
+        self.assertGreater(compacted_n, 0)
+        self.assertIn("[Compacted memory]", agent.memory.history[0]["content"])
+        agent.restore(cp)
+        self.assertEqual(len(agent.memory.history), len(cp["memory"]["history"]))
+
+        # Structured output + on_event
+        from aiecosystem.types import ChatResult
+
+        class _SchemaBrain:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def chat(self, prompt_or_messages: Any, **kwargs: Any) -> ChatResult:
+                self.calls += 1
+                if self.calls == 1:
+                    return ChatResult(model="test", text="not json")
+                return ChatResult(model="test", text='```json\n{"answer": "ok", "score": 1}\n```')
+
+        events: list[dict[str, Any]] = []
+        s_agent = Agent(_SchemaBrain(), name="struct")
+        s_res = s_agent.run(
+            "Return status",
+            response_schema={"type": "object", "required": ["answer", "score"]},
+            on_event=events.append,
+        )
+        self.assertEqual(s_res.parsed, {"answer": "ok", "score": 1})
+        self.assertEqual(events[0]["type"], "run_start")
+        self.assertEqual(events[-1]["type"], "run_end")
+
+        # Duplicate-tool-call loop guard
+        class _LoopBrain:
+            def chat(self, prompt_or_messages: Any, **kwargs: Any) -> ChatResult:
+                return ChatResult(
+                    model="test",
+                    text="",
+                    tool_calls=[
+                        {"id": "tc1", "type": "function", "function": {"name": "multiply", "arguments": '{"a": 2, "b": 3}'}}
+                    ],
+                )
+
+        loop_events: list[dict[str, Any]] = []
+        loop_agent = Agent(_LoopBrain(), name="looper", tools=[multiply], max_steps=10)
+        loop_res = loop_agent.run("loop", on_event=loop_events.append)
+        self.assertLess(len(loop_res.steps), 10)
+        self.assertTrue(any(ev["type"] == "loop_guard" for ev in loop_events))
+
     def test_graph_map_parallel_cycles_and_exports(self) -> None:
         mock_brain = _MockBrain()
         agent = Agent(mock_brain, name="writer")
@@ -318,7 +370,10 @@ class TestFrameworkExtensions(unittest.TestCase):
             self.assertEqual(result.state["b"], "ok")
             self.assertIn("ECHO", result.state["output"])
             self.assertGreaterEqual(result.steps_executed, 4)
-            self.assertTrue(any(Path(tmp).glob("step_*.json")))
+            ckpts = sorted(Path(tmp).glob("step_*.json"))
+            self.assertTrue(ckpts)
+            resumed = compiled.resume(ckpts[0], next_node="branch_b")
+            self.assertEqual(resumed.state.get("b"), "ok")
 
         mermaid = compiled.to_mermaid(result.trace)
         self.assertIn("flowchart TD", mermaid)
@@ -830,6 +885,23 @@ class TestFrameworkExtensions(unittest.TestCase):
             self.assertEqual(rc8, 0)
             self.assertIn("Key bindings:", fake_out7.getvalue())
             self.assertIn("Ctrl+O", fake_out7.getvalue())
+
+            # 11. Live @file and /command popup suggestions as user types
+            from aiecosystem.cli import _get_live_suggestions
+
+            ts, te, at_items = _get_live_suggestions("check @", 7, ws)
+            self.assertEqual((ts, te), (6, 7))
+            self.assertIn("@demo.txt", at_items)
+            self.assertIn("@subdir/", at_items)
+
+            _, _, up_items = _get_live_suggestions("@..", 3, ws)
+            self.assertIn("@../", up_items)
+
+            _, _, cmd_items = _get_live_suggestions("/st", 3, ws)
+            self.assertIn("/status", cmd_items)
+
+            _, _, sub_items = _get_live_suggestions("/skill cr", 9, ws)
+            self.assertEqual(sub_items, ["create"])
 
     def test_cron_manager_scheduler_tasks_kill_and_cli(self) -> None:
         import io

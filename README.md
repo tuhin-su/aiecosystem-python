@@ -12,7 +12,7 @@ Pure-stdlib Python SDK for **[AIEcosystem](https://github.com/tuhin-su/AIEcosyst
 - **Direct Unix IPC (`AF_UNIX`)** — connects to `data/brain.sock` or any custom socket path via `sockfile=...`.
 - **Unified Multimodal Interface** — chat, streaming, vision, OCR, embeddings, FLUX image generation (with on-demand LoRAs), 4x/8K upscaling, ONNX segmentation, and DINOv2 visual features.
 - **Typed Model Handles & Composition** — `ChatModel`, `OcrModel`, `EmbeddingModel`, `ImageGenModel`, `UpscaleModel`, `OnnxModel`, and `ModelSet` pipelines passing RAM buffers directly between models.
-- **Agentic Framework (`AIEcosystem` Facade)** — Hybrid `RAGIndex` (dense + BM25 + RRF), `KnowledgeGraph` / `KnowledgeBase` (GraphRAG), `SkillRegistry` & `SkillManager` (AI self-skill CRUD + `SKILL.md` + `@skill`), `Agent` & `AgentTeam` (`@tool`), Artex-style `GraphMap` workflows, `LargeLab` Central Learning & LoRA training, `ContainerRuntime` + `MCPClient`, `SystemToolkit` OS/desktop tools, `CronManager`, `PermissionPolicy` + `HookRegistry`, `PluginManager` + zero-login `RegistryHub`, and the `agi` Terminal UI / CI CLI.
+- **Agentic Framework (`AIEcosystem` Facade)** — Hybrid `RAGIndex` (dense + BM25 + RRF + `knn()` similarity filtering), `KnowledgeGraph` / `KnowledgeBase` (GraphRAG), `SkillRegistry` & `SkillManager` (AI self-skill CRUD + `SKILL.md` + `@skill`), `Agent` & `AgentTeam` (`@tool`, `response_schema`, `checkpoint()`/`restore()`, `list_tools(page=1)` pagination, loop guard), Artex-style `GraphMap` workflows (with `resume()`), `LargeLab` Central Learning & LoRA training, `ContainerRuntime` + `MCPClient`, `SystemToolkit` OS/desktop tools, `CronManager`, `PermissionPolicy` + `HookRegistry`, `PluginManager` + zero-login `RegistryHub`, and the `agi` Terminal UI / CI CLI.
 - **Full Brain Control** — `BrainConfigManager`, `ModelRegistry` (`.xz` export/import, Hugging Face `pull()`, external providers), `SoulManager`, `LogManager`, and `LiveCatalog` autocomplete.
 - **PEP 561 Typed** — ships `py.typed` with full type hints and `StrEnum` / `Literal` IDE suggestions.
 
@@ -70,9 +70,12 @@ print(chat.ask("Hello!").text)
 ### Terminal UI & CI Mode (`agi` CLI)
 
 ```bash
-agi --workspace . --auto-start        # Interactive Claude Code / OpenCode style Terminal UI
+agi                                   # Interactive Terminal UI (auto-starts aieco-brain, stores data in ~/.agi)
+agi --workspace . --image shot.png    # Attach images or mention @file / @../path inline
 agi -p "Summarize this repo" --json   # Headless CI mode
 ```
+
+Interactive highlights: live `@file` (including `../`, `~/`, `/`) and `/command` popup menus, ANSI Markdown rendering, `Ctrl+O` (`/expand`) to toggle tool outputs, `Ctrl+C` to stop the current task without exiting, `Ctrl+D` to quit, plus `/goal`, `/teamwork`, `/grill-me`, `/artifact`, `/steps`, `/suggestion`, `/compact`, `/model`, `/status`, `/diff`, `/policy`, and `/keys`.
 
 ### Streaming, Vision, and Multimodal Handles
 
