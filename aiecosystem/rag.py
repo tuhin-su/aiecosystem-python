@@ -15,7 +15,7 @@ from operator import mul
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from .types import AIEcosystemError, ChatResult
+from .types import AIEcosystemError, ChatResult, open_sqlite
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 
@@ -477,7 +477,7 @@ class RAGIndex:
     def save(self, path: str | Path) -> Path:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock, sqlite3.connect(str(target), timeout=30.0) as conn:
+        with self._lock, open_sqlite(target) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS chunks (
@@ -516,7 +516,7 @@ class RAGIndex:
         self._chunks.clear()
         self._id_to_idx.clear()
         self._bm25 = BM25Index()
-        with sqlite3.connect(str(src)) as conn:
+        with open_sqlite(src) as conn:
             rows = conn.execute(
                 "SELECT idx, id, doc_id, text, metadata, vector FROM chunks ORDER BY idx ASC"
             ).fetchall()
