@@ -12,7 +12,7 @@ Pure-stdlib Python SDK for **[AIEcosystem](https://github.com/tuhin-su/AIEcosyst
 - **Direct Unix IPC (`AF_UNIX`)** — connects to `data/brain.sock` or any custom socket path via `sockfile=...`.
 - **Unified Multimodal Interface** — chat, streaming, vision, OCR, embeddings, FLUX image generation (with on-demand LoRAs), 4x/8K upscaling, ONNX segmentation, and DINOv2 visual features.
 - **Typed Model Handles & Composition** — `ChatModel`, `OcrModel`, `EmbeddingModel`, `ImageGenModel`, `UpscaleModel`, `OnnxModel`, and `ModelSet` pipelines passing RAM buffers directly between models.
-- **Agentic Framework (`AIEcosystem` Facade)** — Hybrid `RAGIndex` (dense + BM25 + RRF), `KnowledgeGraph` / `KnowledgeBase` (GraphRAG), `SkillRegistry` (`SKILL.md` + `@skill`), `Agent` & `AgentTeam` (`@tool`), Artex-style `GraphMap` workflows, `LargeLab` Central Learning & LoRA training, and `ContainerRuntime` + `MCPClient` (stdio/HTTP JSON-RPC 2.0).
+- **Agentic Framework (`AIEcosystem` Facade)** — Hybrid `RAGIndex` (dense + BM25 + RRF), `KnowledgeGraph` / `KnowledgeBase` (GraphRAG), `SkillRegistry` & `SkillManager` (AI self-skill CRUD + `SKILL.md` + `@skill`), `Agent` & `AgentTeam` (`@tool`), Artex-style `GraphMap` workflows, `LargeLab` Central Learning & LoRA training, `ContainerRuntime` + `MCPClient`, `SystemToolkit` OS/desktop tools, `CronManager`, `PermissionPolicy` + `HookRegistry`, `PluginManager` + zero-login `RegistryHub`, and the `agi` Terminal UI / CI CLI.
 - **Full Brain Control** — `BrainConfigManager`, `ModelRegistry` (`.xz` export/import, Hugging Face `pull()`, external providers), `SoulManager`, `LogManager`, and `LiveCatalog` autocomplete.
 - **PEP 561 Typed** — ships `py.typed` with full type hints and `StrEnum` / `Literal` IDE suggestions.
 
@@ -67,6 +67,13 @@ chat = ChatModel(sockfile="/path/to/brain.sock")
 print(chat.ask("Hello!").text)
 ```
 
+### Terminal UI & CI Mode (`agi` CLI)
+
+```bash
+agi --workspace . --auto-start        # Interactive Claude Code / OpenCode style Terminal UI
+agi -p "Summarize this repo" --json   # Headless CI mode
+```
+
 ### Streaming, Vision, and Multimodal Handles
 
 ```python
@@ -89,7 +96,7 @@ up.save("output_upscaled.png")
 
 - Core Brain & Model Handles: [docs/PYTHON_SDK.md](docs/PYTHON_SDK.md)
 - Full Framework Guide (`AIEcosystem`, RAG, KnowledgeGraph, Skills, Agents, `GraphMap`, `LargeLab`, `ContainerRuntime` & `MCPClient`): [docs/FRAMEWORK_GUIDE.md](docs/FRAMEWORK_GUIDE.md)
-- Runnable Examples: [examples/](examples/) (`01_brain_and_models.py` through `06_container_and_mcp.py`)
+- Runnable Examples: [examples/](examples/) (`01_brain_and_models.py` through `08_cron_plugins_and_cli.py`)
 
 ## Testing
 
