@@ -1,3 +1,4 @@
+prune .agents
 prune docs
 prune examples
 prune tests
