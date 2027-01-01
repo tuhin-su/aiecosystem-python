@@ -694,6 +694,11 @@ class TestFrameworkExtensions(unittest.TestCase):
             r_tool = agi.chat('USE_TOOL:read_file {"path": "hello.py"}')
             self.assertIn("world", r_tool.text)
 
+            r_write = agi.chat('USE_TOOL:write_file {"path": "pwd_out.txt", "content": "written_to_pwd"}')
+            self.assertIn("written", r_write.text)
+            self.assertEqual((ws / "pwd_out.txt").read_text(encoding="utf-8"), "written_to_pwd")
+            self.assertIn(str(ws.resolve()), agi.agent.system)
+
             r_sub = agi.chat('USE_TOOL:spawn_subagent {"role": "reviewer", "task": "Review hello.py"}')
             self.assertIn("ECHO", r_sub.text)
 
@@ -873,6 +878,13 @@ class TestFrameworkExtensions(unittest.TestCase):
             tbl_out = _render_markdown(tbl_in, color=True)
             self.assertIn("─┼─", tbl_out)
             self.assertIn("read_file", tbl_out)
+
+            # Wrapped prompt cursor row/col math for long inputs
+            from aiecosystem.cli import _InteractiveLineEditor
+
+            self.assertEqual(_InteractiveLineEditor._row_col(2, "a" * 80, 80, 40), (2, 2))
+            self.assertEqual(_InteractiveLineEditor._row_col(2, "a" * 80, 40, 40), (1, 2))
+            self.assertEqual(_InteractiveLineEditor._row_col(2, "hi\nworld", 8, 40), (1, 5))
 
             # 8. Compact tool step summary & /expand (Ctrl+O) toggle
             fake_in5 = io.StringIO('USE_TOOL:read_file {"path": "demo.txt"}\n/expand\n/expand\n/exit\n')

@@ -154,6 +154,7 @@ class AGIAgent:
 
         prompt = system_prompt or (
             "You are AIEcosystem AGI, a fast local coding and system assistant. "
+            f"Working directory (pwd): {self.workspace}. Use relative paths with read_file/write_file/edit_file to read and write files here. "
             "Answer directly when no tool is needed. "
             "All peer model calls run internally inside Brain via <aieco_delegate>—never use agent tools to list or call models. "
             f"You have {len(tools)}+ tools available (10 per page): call list_tools(page=1) to browse or filter them."

@@ -1045,6 +1045,7 @@ class _InteractiveLineEditor:
         self._kill_buf = ""
         self._lock = threading.RLock()
         self._active_render: tuple[str, str, str, int, list[str], int] | None = None
+        self._prev_cursor_row = 0
         self._load_history()
 
     def _load_history(self) -> None:
@@ -1105,6 +1106,32 @@ class _InteractiveLineEditor:
             return buf.decode("utf-8", errors="replace")
         return b.decode("utf-8", errors="replace")
 
+    @staticmethod
+    def _row_col(prompt_len: int, text: str, pos: int, cols: int) -> tuple[int, int]:
+        """Compute 0-based (row, col) of character index `pos` with terminal wrapping."""
+        width = max(1, cols)
+        row = 0
+        col = prompt_len
+        while col >= width:
+            row += 1
+            col -= width
+        for ch in text[:pos]:
+            if ch == "\n":
+                row += 1
+                col = 0
+            else:
+                col += 1
+                if col >= width:
+                    row += 1
+                    col = 0
+        return row, col
+
+    def _move_to_origin_and_clear(self) -> None:
+        if self._prev_cursor_row > 0:
+            self.out.write(f"\033[{self._prev_cursor_row}A")
+            self._prev_cursor_row = 0
+        self.out.write("\r\033[J")
+
     def _render(
         self,
         prompt_plain: str,
@@ -1116,23 +1143,34 @@ class _InteractiveLineEditor:
     ) -> None:
         with self._lock:
             self._active_render = (prompt_plain, prompt_styled, buf, cursor, suggestions, sel_idx)
-            self.out.write(f"\r\033[J{prompt_styled}{buf}")
+            cols = max(20, shutil.get_terminal_size((80, 24)).columns)
+            self._move_to_origin_and_clear()
+            display_buf = buf.replace("\n", "\r\n")
+            self.out.write(f"{prompt_styled}{display_buf}")
+            end_row, end_col = self._row_col(len(prompt_plain), buf, len(buf), cols)
+            # If the last character landed exactly on the right edge, keep cursor on end_row
+            if end_col == 0 and end_row > 0 and (not buf or buf[-1] != "\n"):
+                self.out.write(" \b")
             if suggestions:
                 for i, item in enumerate(suggestions):
                     if i == sel_idx:
                         marker = f"\033[36;1m› {item}\033[0m" if self.color else f"> {item}"
                     else:
                         marker = f"\033[2m  {item}\033[0m" if self.color else f"  {item}"
-                    self.out.write(f"\r\n  {marker}")
+                    self.out.write(f"\r\n  {marker[: max(10, cols - 3)]}")
                 self.out.write(f"\033[{len(suggestions)}A")
-            col = len(prompt_plain) + cursor
-            self.out.write("\r" + (f"\033[{col}C" if col > 0 else ""))
+            cur_row, cur_col = self._row_col(len(prompt_plain), buf, cursor, cols)
+            up_rows = end_row - cur_row
+            if up_rows > 0:
+                self.out.write(f"\033[{up_rows}A")
+            self.out.write("\r" + (f"\033[{cur_col}C" if cur_col > 0 else ""))
+            self._prev_cursor_row = cur_row
             self.out.flush()
 
     def clear_active_line(self) -> None:
         with self._lock:
             if self._active_render is not None:
-                self.out.write("\r\033[J")
+                self._move_to_origin_and_clear()
                 self.out.flush()
 
     def redraw_active_line(self) -> None:
@@ -1177,7 +1215,8 @@ class _InteractiveLineEditor:
                 if key in ("\r", "\n"):
                     with self._lock:
                         self._active_render = None
-                        self.out.write("\r\033[J" + p_styled + buf + "\r\n")
+                        self._move_to_origin_and_clear()
+                        self.out.write(p_styled + buf.replace("\n", "\r\n") + "\r\n")
                         self.out.flush()
                     if buf.strip() and (not self.history or self.history[-1] != buf):
                         self.history.append(buf)
@@ -1186,7 +1225,8 @@ class _InteractiveLineEditor:
                 if key == "\x03":  # Ctrl+C
                     with self._lock:
                         self._active_render = None
-                        self.out.write("\r\033[J" + p_styled + buf + "^C\r\n")
+                        self._move_to_origin_and_clear()
+                        self.out.write(p_styled + buf.replace("\n", "\r\n") + "^C\r\n")
                         self.out.flush()
                     raise KeyboardInterrupt()
 
@@ -1194,7 +1234,8 @@ class _InteractiveLineEditor:
                     if not buf:
                         with self._lock:
                             self._active_render = None
-                            self.out.write("\r\033[J\r\n")
+                            self._move_to_origin_and_clear()
+                            self.out.write("\r\n")
                             self.out.flush()
                         raise EOFError()
                     continue
@@ -1202,21 +1243,24 @@ class _InteractiveLineEditor:
                 if key == "\x0f":  # Ctrl+O
                     with self._lock:
                         self._active_render = None
-                        self.out.write("\r\033[J\r\n")
+                        self._move_to_origin_and_clear()
+                        self.out.write("\r\n")
                         self.out.flush()
                     return "/expand"
 
                 if key == "\x07":  # Ctrl+G
                     with self._lock:
                         self._active_render = None
-                        self.out.write("\r\033[J\r\n")
+                        self._move_to_origin_and_clear()
+                        self.out.write("\r\n")
                         self.out.flush()
                     return "/suggestion"
 
                 if key == "\x14":  # Ctrl+T
                     with self._lock:
                         self._active_render = None
-                        self.out.write("\r\033[J\r\n")
+                        self._move_to_origin_and_clear()
+                        self.out.write("\r\n")
                         self.out.flush()
                     return "/status"
 
