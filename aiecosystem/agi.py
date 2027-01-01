@@ -33,7 +33,7 @@ class AGIAgent:
         system_prompt: str | None = None,
         enable_coding_tools: bool = True,
         enable_system_tools: bool = True,
-        enable_multimodal_tools: bool = False,
+        enable_multimodal_tools: bool = True,
         enable_web_tools: bool = True,
         container: Any = None,
         mcp_clients: list[Any] | None = None,
@@ -156,7 +156,7 @@ class AGIAgent:
             "You are AIEcosystem AGI, a fast local coding and system assistant. "
             f"Working directory (pwd): {self.workspace}. Use relative paths with read_file/write_file/edit_file to read and write files here. "
             "Answer directly when no tool is needed. "
-            "All peer model calls run internally inside Brain via <aieco_delegate>—never use agent tools to list or call models. "
+            "Use brain_models() to discover available peer models and brain_call_model(model=..., prompt=...) to delegate tasks to specialist models. "
             f"You have {len(tools)}+ tools available (10 per page): call list_tools(page=1) to browse or filter them."
         )
         self.agent = Agent(
@@ -177,7 +177,18 @@ class AGIAgent:
             policy=self.policy,
             hooks=self.hooks,
             lazy_tools=True,
-            core_tools=("read_file", "write_file", "edit_file", "list_dir", "search_code", "run_shell"),
+            core_tools=(
+                "read_file",
+                "write_file",
+                "edit_file",
+                "list_dir",
+                "search_code",
+                "run_shell",
+                "brain_models",
+                "brain_call_model",
+                "brain_generate_image",
+                "brain_ocr",
+            ),
             recent_tools_limit=5,
             **chat_params,
         )

@@ -438,14 +438,127 @@ class Agent:
             def brain_ocr(image_path: str) -> str:
                 return brain_ref.ocr(image_path).text
 
-            @tool(name="brain_generate_image", description="Generate an image from a prompt and save it to output_path.")
-            def brain_generate_image(prompt: str, output_path: str, width: int = 512, height: int = 512) -> str:
-                img = brain_ref.generate_image(prompt, width=width, height=height)
+            @tool(
+                name="brain_generate_image",
+                description="Generate or edit an image from a prompt (optional model e.g. qwen_image_edit, optional init_image) and save to output_path.",
+            )
+            def brain_generate_image(
+                prompt: str,
+                output_path: str,
+                width: int = 512,
+                height: int = 512,
+                model: str = "",
+                init_image: str = "",
+            ) -> str:
+                kwargs: dict[str, Any] = {"width": width, "height": height}
+                if model:
+                    kwargs["model"] = model
+                if init_image:
+                    kwargs["init_image"] = init_image
+                img = brain_ref.generate_image(prompt, **kwargs)
                 saved = img.save(output_path)
                 return str(saved)
 
-            self.tools.register(brain_ocr)
-            self.tools.register(brain_generate_image)
+            @tool(
+                name="brain_models",
+                description="List all live AIEcosystem Brain models, capabilities, loaded status, and compatible LoRAs.",
+            )
+            def brain_models() -> dict[str, Any]:
+                topo = brain_ref.topology() if hasattr(brain_ref, "topology") else {}
+                ps = brain_ref.ps() if hasattr(brain_ref, "ps") else {}
+                loras = brain_ref.loras(compatible_only=True) if hasattr(brain_ref, "loras") else []
+                models = [
+                    {
+                        "id": m.get("id"),
+                        "capabilities": m.get("capabilities") or [],
+                        "backend": m.get("backend"),
+                        "is_primary": bool(m.get("is_primary", False)),
+                    }
+                    for m in (topo.get("models") or [])
+                    if isinstance(m, dict)
+                ]
+                return {
+                    "active_model": ps.get("active_model"),
+                    "primary_model": ps.get("primary_model"),
+                    "models": models,
+                    "loras": [l.get("name") for l in loras if isinstance(l, dict) and l.get("name")],
+                }
+
+            @tool(
+                name="brain_call_model",
+                description="Call another AIEcosystem Brain model by ID (chat, thinking, embeddings, ocr, image_generation, image_editing, upscale, segmentation, visual_features).",
+            )
+            def brain_call_model(
+                model: str,
+                prompt: str = "Reply with OK and your model role.",
+                image_path: str = "",
+                output_path: str = "",
+                disable_thinking: bool = True,
+            ) -> dict[str, Any]:
+                t_start = time.perf_counter()
+                models_reg = getattr(brain_ref, "models", None)
+                info = models_reg.get(model) if models_reg is not None and hasattr(models_reg, "get") else None
+                caps = set(info.capabilities) if info else set()
+
+                if "embeddings" in caps:
+                    res = brain_ref.embed(prompt, model=model)
+                    return {
+                        "model": model,
+                        "status": "ok",
+                        "ms": round((time.perf_counter() - t_start) * 1000),
+                        "dimensions": res.dimensions,
+                    }
+                if "ocr" in caps and "chat" not in caps:
+                    if not image_path:
+                        return {"model": model, "status": "skipped", "reason": "ocr requires image_path"}
+                    res = brain_ref.ocr(image_path, prompt=prompt, model=model)
+                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "text": res.text[:500]}
+                if "image_generation" in caps or "image_editing" in caps:
+                    gen_kwargs: dict[str, Any] = {"model": model, "width": 512, "height": 512}
+                    if image_path:
+                        gen_kwargs["init_image"] = image_path
+                    img = brain_ref.generate_image(prompt, **gen_kwargs)
+                    saved_to = str(img.save(output_path)) if output_path else None
+                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "bytes": len(img.bytes_data), "output_path": saved_to}
+                if "upscale" in caps or "image_upscale" in caps:
+                    if not image_path:
+                        return {"model": model, "status": "skipped", "reason": "upscale requires image_path"}
+                    up = brain_ref.upscale(image_path, model=model)
+                    saved_to = str(up.save(output_path)) if output_path else None
+                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "bytes": len(up.bytes_data), "output_path": saved_to}
+                if "segmentation" in caps:
+                    if not image_path:
+                        return {"model": model, "status": "skipped", "reason": "segmentation requires image_path"}
+                    seg = brain_ref.segment(image_path, model=model)
+                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "keys": list(seg.keys())}
+                if "visual_features" in caps:
+                    if not image_path:
+                        return {"model": model, "status": "skipped", "reason": "visual_features requires image_path"}
+                    feat = brain_ref.features(image_path, model=model)
+                    return {"model": model, "status": "ok", "ms": round((time.perf_counter() - t_start) * 1000), "keys": list(feat.keys())}
+                if "text_encoder" in caps or "vae" in caps:
+                    return {"model": model, "status": "asset_only", "capabilities": list(caps)}
+
+                imgs = [image_path] if image_path else None
+                res = brain_ref.chat(
+                    prompt,
+                    model=model,
+                    images=imgs,
+                    internal_brain=False,
+                    disable_thinking=disable_thinking,
+                    max_tokens=512,
+                )
+                return {
+                    "model": model,
+                    "status": "ok",
+                    "ms": round((time.perf_counter() - t_start) * 1000),
+                    "text": res.text[:1000],
+                }
+
+            for bt in (brain_ocr, brain_generate_image, brain_models, brain_call_model):
+                t_obj = getattr(bt, "_aieco_tool", bt)
+                if self.tools.get(t_obj.name) is None:
+                    self.tools.register(bt)
 
         if self.container is not None and hasattr(self.container, "to_tools"):
             for t in self.container.to_tools():

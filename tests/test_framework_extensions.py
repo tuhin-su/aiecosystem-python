@@ -707,10 +707,15 @@ class TestFrameworkExtensions(unittest.TestCase):
             self.assertIsNotNone(initial_tools)
             initial_names = [t["function"]["name"] for t in initial_tools]  # type: ignore[index]
             self.assertEqual(initial_names[0], "list_tools")
-            self.assertLessEqual(len(initial_names), 10)
-            self.assertNotIn("brain_models", initial_names)
-            self.assertNotIn("brain_call_model", initial_names)
+            self.assertLessEqual(len(initial_names), 14)
+            self.assertIn("brain_models", initial_names)
+            self.assertIn("brain_call_model", initial_names)
             self.assertIn("spawn_subagent", agi.agent._recent_tool_names)
+
+            # model -> agent -> model delegation via brain_call_model
+            r_peer = agi.chat('USE_TOOL:brain_call_model {"model": "specialist_8b", "prompt": "Ping peer"}')
+            self.assertIn("specialist_8b", r_peer.text)
+            self.assertIn("Ping peer", r_peer.text)
 
             # list_tools supports pagination (10 per page) and keyword filtering
             page1 = agi.agent.tools.get("list_tools").fn(page=1, page_size=10)  # type: ignore[union-attr]
